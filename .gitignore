@@ -1,0 +1,18 @@
+# ビルド環境・中間物・配布物（配布物は GitHub Releases に置く）
+.venv/
+__pycache__/
+*.pyc
+build_out/
+build_onefile/
+dist/
+
+# ffmpeg.exe は 100MB を超えるため入れない（build.ps1 が imageio-ffmpeg から取得する）
+assets/ffmpeg.exe
+
+# OS / エディタ
+Thumbs.db
+.vscode/
+.claude/
+
+# 開発用の引き継ぎメモ（開発機の情報を含むので公開しない）
+CLAUDE.md

@@ -1,0 +1,27 @@
+QuickTrim に同梱しているサードパーティ製ソフトウェア
+======================================================
+
+■ FFmpeg（ffmpeg.exe）
+  バージョン: 9.0.2 essentials build（gyan.dev 配布のビルド。imageio-ffmpeg パッケージ経由で取得）
+  ライセンス: GNU General Public License v3（--enable-gpl --enable-version3 でビルド）
+  FFmpeg 公式サイト: https://ffmpeg.org/
+  ビルド配布元:       https://www.gyan.dev/ffmpeg/builds/
+  ソースコード:       https://ffmpeg.org/download.html （FFmpeg 9.0.2）
+  QuickTrim は ffmpeg.exe を別プロセスとして呼び出しているだけで、FFmpeg のコードを
+  組み込んだり改変したりはしていません。
+
+■ Python ランタイム
+  ライセンス: Python Software Foundation License
+  https://www.python.org/
+
+■ Tcl/Tk（tkinter）
+  ライセンス: Tcl/Tk License（BSD 系）
+  https://www.tcl.tk/
+
+■ tkinterdnd2（ドラッグ＆ドロップ機能）
+  ライセンス: MIT License
+  https://github.com/Eliav2/tkinterdnd2
+
+■ PyInstaller ブートローダー
+  ライセンス: GPL v2 with bootloader exception（同梱した実行ファイルの配布は制限されません）
+  https://pyinstaller.org/
