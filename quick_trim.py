@@ -9,6 +9,7 @@ import json
 import math
 from array import array
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -24,7 +25,7 @@ try:
 except ImportError:
     HAS_DND = False
 
-APP_VERSION = "1.2"
+APP_VERSION = "1.3"
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 SETTINGS_PATH = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "QuickTrim", "settings.json")
 
@@ -35,6 +36,15 @@ PRESETS = {
     "軽量": (32, 28, 3, "128k"),
 }
 DEFAULT_PRESET = "標準（おすすめ）"
+# 音声だけ取り出すときの mp3 のビットレート（画質プリセットに合わせる）
+MP3_BITRATE = {"高画質": "320k", "標準（おすすめ）": "192k", "軽量": "128k"}
+# 出力形式: 表示名 → 内部名
+OUT_FORMATS = {
+    "自動（動画→mp4／音声→m4a）": "auto",
+    "mp3（音声だけ取り出す）": "mp3",
+    "m4a（音声だけ取り出す・AAC）": "m4a",
+}
+DEFAULT_FORMAT = "自動（動画→mp4／音声→m4a）"
 MAX_FPS = 60
 
 # 波形表示: モノラル 8kHz の PCM を受け取り、最大 WAVE_BINS 区間のピークに間引く
@@ -271,14 +281,27 @@ def cpu_filters(info, box):
     return ",".join(f)
 
 
-def build_commands(ffmpeg, path, info, start, length, out, enc, preset, limit1080, cuda_ok):
+def output_kind(info, fmt):
+    """実際に出力する形式（mp4 / m4a / mp3）。fmt は OUT_FORMATS の内部名。"""
+    if fmt in ("mp3", "m4a"):
+        return fmt
+    return "mp4" if info.has_video else "m4a"
+
+
+def build_commands(ffmpeg, path, info, start, length, out, enc, preset, limit1080, cuda_ok, fmt="auto"):
     """実行候補のコマンドを優先順に返す（先頭が失敗したら次を試す）。"""
     abr = PRESETS[preset][3]
     head = [ffmpeg, "-hide_banner", "-y"]
     seek = ["-ss", f"{start:.3f}"]
     tail = ["-progress", "pipe:1", "-nostats", out]
 
-    if not info.has_video:
+    kind = output_kind(info, fmt)
+    if kind == "mp3":
+        # mp3 は 2ch まで。5.1ch などもステレオにまとめる
+        return [("CPU", head + seek + ["-i", path, "-t", f"{length:.3f}", "-map", "0:a:0", "-vn", "-ac", "2",
+                                       "-c:a", "libmp3lame", "-b:a", MP3_BITRATE[preset], "-id3v2_version", "3"]
+                 + tail)]
+    if kind == "m4a":
         return [("CPU", head + seek + ["-i", path, "-t", f"{length:.3f}", "-map", "0:a:0", "-vn",
                                        "-c:a", "aac", "-b:a", abr] + tail)]
 
@@ -413,7 +436,7 @@ def read_wave_peaks(ffmpeg, path, duration, on_update=None, should_stop=None):
     return snapshot(), sec_per_bin
 
 
-def thumb_cmd(ffmpeg, path, info, t, fast):
+def thumb_cmd(ffmpeg, path, info, t, fast, size=(320, 180)):
     """t 秒のサムネイル 1 枚を PPM で標準出力に出すコマンド。
 
     fast=True はキーフレームだけをデコードする（t 以前の直近のキーフレーム。約半分の時間）。
@@ -422,7 +445,7 @@ def thumb_cmd(ffmpeg, path, info, t, fast):
     pre = ["-skip_frame", "nokey", "-noaccurate_seek"] if fast else []
     return ([ffmpeg, "-hide_banner", "-loglevel", "error"] + pre
             + ["-ss", f"{t:.3f}", "-i", path, "-an", "-sn", "-dn", "-frames:v", "1",
-               "-vf", thumb_filter(info), "-f", "image2pipe", "-vcodec", "ppm", "-"])
+               "-vf", thumb_filter(info, *size), "-f", "image2pipe", "-vcodec", "ppm", "-"])
 
 
 def coarse_to_fine(n):
@@ -443,11 +466,561 @@ def coarse_to_fine(n):
     return order
 
 
-def thumb_filter(info):
-    f = "scale=320:180:force_original_aspect_ratio=decrease"
+def thumb_filter(info, w=320, h=180):
+    f = f"scale={w}:{h}:force_original_aspect_ratio=decrease"
     if info.hdr:
         f += "," + TONEMAP
     return f
+
+
+# ---------------------------------------------------------------- プレビュー再生
+PLAY_RATE = 48000      # 再生用の音声: 48kHz・ステレオ・16bit
+PLAY_MAX_FPS = 30      # 再生用の映像は最大 30fps に間引く（表示が追いつくように）
+PLAY_MAX_SIZE = (1280, 720)
+
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes as _wt
+
+    class _WAVEFORMATEX(ctypes.Structure):
+        _fields_ = [("wFormatTag", _wt.WORD), ("nChannels", _wt.WORD), ("nSamplesPerSec", _wt.DWORD),
+                    ("nAvgBytesPerSec", _wt.DWORD), ("nBlockAlign", _wt.WORD), ("wBitsPerSample", _wt.WORD),
+                    ("cbSize", _wt.WORD)]
+
+    class _WAVEHDR(ctypes.Structure):
+        pass
+
+    _WAVEHDR._fields_ = [("lpData", ctypes.c_void_p), ("dwBufferLength", _wt.DWORD),
+                         ("dwBytesRecorded", _wt.DWORD), ("dwUser", ctypes.c_size_t), ("dwFlags", _wt.DWORD),
+                         ("dwLoops", _wt.DWORD), ("lpNext", ctypes.POINTER(_WAVEHDR)), ("reserved", ctypes.c_size_t)]
+
+    class _MMTIME(ctypes.Structure):
+        _fields_ = [("wType", _wt.UINT), ("u", _wt.DWORD), ("pad", _wt.DWORD)]
+
+    try:
+        _winmm = ctypes.WinDLL("winmm")
+        _winmm.waveOutOpen.argtypes = [ctypes.POINTER(ctypes.c_void_p), _wt.UINT, ctypes.POINTER(_WAVEFORMATEX),
+                                       ctypes.c_size_t, ctypes.c_size_t, _wt.DWORD]
+        for _fn in ("waveOutPrepareHeader", "waveOutUnprepareHeader", "waveOutWrite"):
+            getattr(_winmm, _fn).argtypes = [ctypes.c_void_p, ctypes.POINTER(_WAVEHDR), _wt.UINT]
+        _winmm.waveOutGetPosition.argtypes = [ctypes.c_void_p, ctypes.POINTER(_MMTIME), _wt.UINT]
+        for _fn in ("waveOutReset", "waveOutClose", "waveOutPause", "waveOutRestart"):
+            getattr(_winmm, _fn).argtypes = [ctypes.c_void_p]
+    except (OSError, AttributeError):
+        _winmm = None
+else:
+    _winmm = None
+
+
+class AudioOut:
+    """waveOut（Windows 標準の音声出力）で 48kHz・ステレオ・16bit の PCM を鳴らす。
+
+    鳴らし終えたサンプル数から再生位置がわかるので、映像はこの位置に合わせて出す（音ズレしない）。
+    """
+    NBUF = 8
+    BUF_BYTES = PLAY_RATE * 4 // 20   # 1つ 50ms
+    WHDR_DONE = 1
+
+    def __init__(self):
+        if _winmm is None:
+            raise OSError("waveOut が使えません")
+        self.h = ctypes.c_void_p()
+        fmt = _WAVEFORMATEX(1, 2, PLAY_RATE, PLAY_RATE * 4, 4, 16, 0)
+        rc = _winmm.waveOutOpen(ctypes.byref(self.h), 0xFFFFFFFF, ctypes.byref(fmt), 0, 0, 0)
+        if rc != 0:
+            raise OSError(f"音声出力を開けませんでした（{rc}）")
+        self.bufs = [ctypes.create_string_buffer(self.BUF_BYTES) for _ in range(self.NBUF)]
+        self.hdrs = [_WAVEHDR() for _ in range(self.NBUF)]
+        self.queued = [False] * self.NBUF
+        self.lock = threading.Lock()
+        self.closed = False
+        self.eof = False
+
+    def _reclaim(self):
+        """鳴らし終えたバッファを回収し、空いているバッファの番号を返す（lock 内で呼ぶ）。"""
+        free = None
+        size = ctypes.sizeof(_WAVEHDR)
+        for i in range(self.NBUF):
+            if self.queued[i] and self.hdrs[i].dwFlags & self.WHDR_DONE:
+                _winmm.waveOutUnprepareHeader(self.h, ctypes.byref(self.hdrs[i]), size)
+                self.queued[i] = False
+            if not self.queued[i] and free is None:
+                free = i
+        return free
+
+    def feed(self, stream, stop):
+        """stream（ffmpeg の標準出力）を最後まで流し込む。別スレッドで呼ぶ。"""
+        size = ctypes.sizeof(_WAVEHDR)
+        try:
+            while not stop.is_set():
+                with self.lock:
+                    if self.closed:
+                        return
+                    i = self._reclaim()
+                if i is None:
+                    time.sleep(0.01)
+                    continue
+                data = stream.read(self.BUF_BYTES)
+                n = len(data) & ~3
+                if n == 0:
+                    break
+                with self.lock:
+                    if self.closed:
+                        return
+                    hd = self.hdrs[i]
+                    ctypes.memmove(self.bufs[i], data, n)
+                    hd.lpData = ctypes.cast(self.bufs[i], ctypes.c_void_p)
+                    hd.dwBufferLength = n
+                    hd.dwFlags = 0
+                    _winmm.waveOutPrepareHeader(self.h, ctypes.byref(hd), size)
+                    _winmm.waveOutWrite(self.h, ctypes.byref(hd), size)
+                    self.queued[i] = True
+        except (OSError, ValueError):
+            pass
+        finally:
+            self.eof = True
+
+    def done(self):
+        """流し込みが終わり、全部鳴らし終えたか。"""
+        if not self.eof:
+            return False
+        with self.lock:
+            return self.closed or all(not q or self.hdrs[i].dwFlags & self.WHDR_DONE
+                                      for i, q in enumerate(self.queued))
+
+    def position(self):
+        """鳴らし終えた秒数。"""
+        with self.lock:
+            if self.closed:
+                return 0.0
+            m = _MMTIME(2, 0, 0)  # TIME_SAMPLES
+            _winmm.waveOutGetPosition(self.h, ctypes.byref(m), ctypes.sizeof(_MMTIME))
+            return m.u / PLAY_RATE
+
+    def pause(self):
+        with self.lock:
+            if not self.closed:
+                _winmm.waveOutPause(self.h)
+
+    def resume(self):
+        with self.lock:
+            if not self.closed:
+                _winmm.waveOutRestart(self.h)
+
+    def close(self):
+        with self.lock:
+            if self.closed:
+                return
+            self.closed = True
+            _winmm.waveOutReset(self.h)
+            size = ctypes.sizeof(_WAVEHDR)
+            for i, q in enumerate(self.queued):
+                if q:
+                    _winmm.waveOutUnprepareHeader(self.h, ctypes.byref(self.hdrs[i]), size)
+            _winmm.waveOutClose(self.h)
+
+
+def fit_size(src, box):
+    """src(w,h) を box(w,h) に収まるよう縮小した偶数サイズ（拡大はしない）。"""
+    sw, sh = max(1, src[0]), max(1, src[1])
+    k = min(box[0] / sw, box[1] / sh, 1.0)
+    return max(2, int(sw * k) // 2 * 2), max(2, int(sh * k) // 2 * 2)
+
+
+class Player:
+    """start 秒から until 秒までを再生する。映像は ffmpeg から rgb24 の生フレームを受け、音声は AudioOut で鳴らす。
+
+    時計は音声の再生位置（音声が無い・鳴らせない・先に終わったときは実時間）。
+    GUI は next_frame() を短い間隔で呼び、返ってきたフレームを表示する。
+    """
+
+    def __init__(self, ffmpeg, path, info, start, until, box):
+        self.start, self.until = start, max(start + 0.05, until)
+        self.stop_evt = threading.Event()
+        self.procs = []
+        self.frames = queue.Queue(maxsize=8)
+        self.pending = None
+        self.next_idx = 0
+        self.video_eof = True
+        self.audio = None
+        self.audio_over = False   # 音声が先に終わり、実時間の時計に切り替えたか
+        self.paused = False
+        self.pause_at = 0.0
+        self.wall_base = None     # 実時間の時計で 0 秒にあたる perf_counter の値
+        self.preroll = False      # 最初の映像待ちで音声を止めているか
+        length = f"{self.until - start:.3f}"
+        base = [ffmpeg, "-hide_banner", "-loglevel", "error", "-ss", f"{start:.3f}", "-i", path, "-t", length]
+        self.w = self.h = 0
+        if info.has_video:
+            self.w, self.h = fit_size(info.display_size, box)
+            self.fps = min(info.fps or 30.0, PLAY_MAX_FPS)
+            vf = f"scale={self.w}:{self.h}" + ("," + TONEMAP if info.hdr else "") + f",fps={self.fps:g}"
+            p = self._spawn(base + ["-map", "0:v:0", "-an", "-sn", "-dn", "-vf", vf,
+                                    "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+            self.video_eof = False
+            threading.Thread(target=self._read_video, args=(p,), daemon=True).start()
+        if info.has_audio:
+            try:
+                self.audio = AudioOut()
+            except OSError:
+                self.audio = None   # 音声出力が無い PC では映像だけ
+            if self.audio:
+                # 映像の最初のフレームが届くまで音声を止めておき、頭を揃える（4K などはデコーダの立ち上がりが遅い）
+                self.preroll = info.has_video
+                if self.preroll:
+                    self.audio.pause()
+                p = self._spawn(base + ["-map", "0:a:0", "-vn", "-ac", "2", "-ar", str(PLAY_RATE),
+                                        "-f", "s16le", "-"])
+                threading.Thread(target=self.audio.feed, args=(p.stdout, self.stop_evt), daemon=True).start()
+
+    def _spawn(self, cmd):
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                             creationflags=NO_WINDOW)
+        self.procs.append(p)
+        return p
+
+    def _read_video(self, proc):
+        size = self.w * self.h * 3
+        try:
+            while not self.stop_evt.is_set():
+                data = proc.stdout.read(size)
+                if len(data) < size:
+                    break
+                while not self.stop_evt.is_set():
+                    try:
+                        self.frames.put(data, timeout=0.1)
+                        break
+                    except queue.Full:
+                        pass
+        except (OSError, ValueError):
+            pass
+        finally:
+            self.video_eof = True
+
+    def clock(self):
+        """再生開始からの秒数。"""
+        if self.audio and not self.audio_over:
+            t = self.audio.position()
+            if not self.audio.done():
+                return t
+            # 音声が先に終わった（音声の短いファイルなど）。ここからは実時間で進める
+            self.audio_over = True
+            self.wall_base = (self.pause_at if self.paused else time.perf_counter()) - t
+        if self.wall_base is None:
+            return 0.0
+        return (self.pause_at if self.paused else time.perf_counter()) - self.wall_base
+
+    def next_frame(self):
+        """表示すべき時刻になった最新のフレーム（rgb24 の bytes）。新しいものが無ければ None。間に合わない分は捨てる。"""
+        if self.preroll and (self.pending is not None or not self.frames.empty() or self.video_eof):
+            self.preroll = False
+            if not self.paused:
+                self.audio.resume()
+        t = self.clock()
+        latest = None
+        while True:
+            if self.pending is None:
+                try:
+                    self.pending = self.frames.get_nowait()
+                except queue.Empty:
+                    break
+                if self.wall_base is None and not self.audio:
+                    self.wall_base = time.perf_counter()  # 映像だけのときは最初のフレームが来た時点を 0 秒に
+                    t = 0.0
+            if self.next_idx / self.fps <= t + 0.005:
+                latest, self.pending = self.pending, None
+                self.next_idx += 1
+            else:
+                break
+        return latest
+
+    def position(self):
+        return min(self.until, self.start + self.clock())
+
+    def finished(self):
+        if self.start + self.clock() >= self.until - 0.001:
+            return True
+        video_done = self.video_eof and self.pending is None and self.frames.empty()
+        audio_done = self.audio is None or self.audio.done()
+        return video_done and audio_done
+
+    def pause(self):
+        if not self.paused:
+            self.paused = True
+            self.pause_at = time.perf_counter()
+            if self.audio:
+                self.audio.pause()
+
+    def resume(self):
+        if self.paused:
+            if self.wall_base is not None:
+                self.wall_base += time.perf_counter() - self.pause_at
+            self.paused = False
+            if self.audio and not self.preroll:
+                self.audio.resume()
+
+    def stop(self):
+        self.stop_evt.set()
+        for p in self.procs:
+            try:
+                p.kill()
+            except OSError:
+                pass
+        if self.audio:
+            self.audio.close()
+
+
+class PlayerWindow:
+    """プレビュー再生のウィンドウ。再生しながら「ここを開始に／終了に」で範囲を決められる。"""
+
+    def __init__(self, app):
+        self.app = app
+        self.win = tk.Toplevel(app.root)
+        self.win.title("QuickTrim — プレビュー再生")
+        # メイン画面の右隣に置く（画面からはみ出すときは左隣、それも無理なら OS 任せ）
+        r = app.root
+        r.update_idletasks()
+        x = r.winfo_rootx() + r.winfo_width() + 8
+        if x + 700 > r.winfo_screenwidth():
+            x = r.winfo_rootx() - 700 - 16
+        self.win.geometry("700x520" + (f"+{x}+{max(0, r.winfo_rooty() - 30)}" if x >= 0 else ""))
+        self.win.minsize(480, 360)
+        self.cv = tk.Canvas(self.win, bg="black", highlightthickness=0)
+        self.cv.pack(fill="both", expand=True)
+        self.cv.bind("<Configure>", lambda e: self._on_resize())
+        self.cv.bind("<Button-1>", lambda e: self.toggle())
+        self.img = None
+        self.img_item = None
+        self.msg_item = None
+
+        ctl = ttk.Frame(self.win)
+        ctl.pack(fill="x", padx=8, pady=(6, 2))
+        self.pos_var = tk.DoubleVar(value=0)
+        self.seek_bar = ttk.Scale(ctl, from_=0, to=1, variable=self.pos_var, orient="horizontal",
+                                  command=lambda v: self._on_seek_drag())
+        self.seek_bar.pack(side="left", fill="x", expand=True)
+        self.seek_bar.bind("<ButtonPress-1>", lambda e: setattr(self, "seeking", True))
+        self.seek_bar.bind("<ButtonRelease-1>", lambda e: self._on_seek_release())
+        self.time_var = tk.StringVar(value="")
+        ttk.Label(ctl, textvariable=self.time_var, font=("Consolas", 10)).pack(side="left", padx=(8, 0))
+
+        bf = ttk.Frame(self.win)
+        bf.pack(fill="x", padx=8, pady=(2, 8))
+        self.play_btn = ttk.Button(bf, text="▶ 再生", width=12, command=self.toggle)
+        self.play_btn.pack(side="left")
+        ttk.Button(bf, text="▶ 範囲を再生", command=self.play_range).pack(side="left", padx=(6, 0))
+        ttk.Button(bf, text="−5秒", width=6, command=lambda: self.skip(-5)).pack(side="left", padx=(12, 0))
+        ttk.Button(bf, text="+5秒", width=6, command=lambda: self.skip(5)).pack(side="left", padx=(2, 0))
+        ttk.Button(bf, text="ここを終了に", command=lambda: self.mark("end")).pack(side="right")
+        ttk.Button(bf, text="ここを開始に", command=lambda: self.mark("start")).pack(side="right", padx=6)
+        ttk.Label(self.win, text="Space: 再生／一時停止　←→: 5秒移動　S / E: ここを開始／終了に",
+                  foreground="#667").pack(anchor="w", padx=8, pady=(0, 6))
+
+        # ボタンにフォーカスがあると Space でそのボタンも押されて二重に動くので、フォーカスを取らせない
+        for w in list(bf.winfo_children()) + [self.seek_bar]:
+            w.configure(takefocus=False)
+        self.win.bind("<space>", lambda e: self.toggle())
+        self.win.bind("<Left>", lambda e: self.skip(-5))
+        self.win.bind("<Right>", lambda e: self.skip(5))
+        for k, key in (("s", "start"), ("e", "end")):
+            self.win.bind(f"<KeyPress-{k}>", lambda e, key=key: self.mark(key))
+            self.win.bind(f"<KeyPress-{k.upper()}>", lambda e, key=key: self.mark(key))
+        self.win.protocol("WM_DELETE_WINDOW", self.close)
+
+        self.player = None
+        self.pos = 0.0
+        self.range_end = None     # 範囲を再生中なら終了位置
+        self.tick_job = None
+        self.still_job = None
+        self.still_seq = 0
+        self.seeking = False
+        self.load_file()
+
+    # ---- 状態
+    @property
+    def info(self):
+        return self.app.info
+
+    def video_box(self):
+        w, h = self.cv.winfo_width(), self.cv.winfo_height()
+        if w < 50 or h < 50:
+            w, h = 640, 360
+        return min(w, PLAY_MAX_SIZE[0]), min(h, PLAY_MAX_SIZE[1])
+
+    def playing(self):
+        return self.player is not None and not self.player.paused
+
+    def load_file(self):
+        """メイン画面で読み込んだファイルに切り替える。"""
+        self.stop()
+        self.pos = 0.0
+        if not self.info:
+            return
+        self.seek_bar.config(to=max(0.01, self.info.duration))
+        self.set_pos(0.0)
+        self.show_message(None if self.info.has_video else "（音声のみ）")
+        self.request_still()
+
+    def set_pos(self, t):
+        self.pos = t
+        if not self.seeking:
+            self.pos_var.set(t)
+        self.time_var.set(f"{fmt_time(t)} / {fmt_time(self.info.duration if self.info else 0)}")
+        self.app.set_playhead(t)
+
+    # ---- 表示
+    def show_message(self, text):
+        self.cv.delete("msg")
+        if text:
+            self.cv.create_text(self.cv.winfo_width() / 2, self.cv.winfo_height() / 2, text=text, fill="#aaa",
+                                font=("Yu Gothic UI", 14), tags="msg")
+            if self.img_item:
+                self.cv.delete(self.img_item)
+                self.img_item, self.img = None, None
+
+    def show_frame(self, data, w, h, ppm=False):
+        if self.img is None or self.img.width() != w or self.img.height() != h:
+            self.img = tk.PhotoImage(width=w, height=h)
+            if self.img_item:
+                self.cv.delete(self.img_item)
+            self.img_item = self.cv.create_image(self.cv.winfo_width() / 2, self.cv.winfo_height() / 2,
+                                                 image=self.img)
+        self.img.configure(data=data if ppm else b"P6 %d %d 255 " % (w, h) + data)
+
+    def _on_resize(self):
+        cx, cy = self.cv.winfo_width() / 2, self.cv.winfo_height() / 2
+        if self.img_item:
+            self.cv.coords(self.img_item, cx, cy)
+        self.cv.coords("msg", cx, cy)
+        if self.player is None and self.info and self.info.has_video:
+            self.request_still()   # 止まっているときは新しい大きさで描き直す
+
+    def request_still(self, delay=80):
+        """止まっているときに、今の位置の 1 枚を出す（連続した要求はまとめる）。"""
+        if not (self.info and self.info.has_video):
+            return
+        if self.still_job:
+            self.win.after_cancel(self.still_job)
+        self.still_job = self.win.after(delay, self._start_still)
+
+    def _start_still(self):
+        self.still_job = None
+        self.still_seq += 1
+        seq, t, info, path = self.still_seq, min(self.pos, max(0.0, self.info.duration - 0.05)), self.info, self.app.path
+        box = self.video_box()
+
+        def work():
+            r = run(thumb_cmd(self.app.ffmpeg, path, info, t, fast=False, size=box))
+            if r.returncode == 0 and r.stdout:
+                try:
+                    self.win.after(0, lambda: self._show_still(seq, r.stdout))
+                except (tk.TclError, RuntimeError):
+                    pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_still(self, seq, data):
+        if seq != self.still_seq or self.player is not None:
+            return
+        try:
+            probe_img = tk.PhotoImage(data=data)
+        except tk.TclError:
+            return
+        self.show_frame(data, probe_img.width(), probe_img.height(), ppm=True)
+
+    # ---- 再生
+    def play(self, start, until=None):
+        self.stop()
+        info = self.info
+        if not info:
+            return
+        if until is None:
+            until = info.duration
+        if start >= until - 0.05:
+            start = 0.0 if until >= info.duration - 0.05 else start
+        self.range_end = until if until < info.duration - 0.001 else None
+        self.player = Player(self.app.ffmpeg, self.app.path, info, start, until, self.video_box())
+        self.play_btn.config(text="❚❚ 一時停止")
+        self._tick()
+
+    def play_range(self):
+        s, e = self.app.vars["start"].get(), self.app.vars["end"].get()
+        if e - s <= 0.05:
+            return
+        self.play(s, e)
+
+    def toggle(self):
+        p = self.player
+        if p is None:
+            self.play(self.pos)
+        elif p.paused:
+            p.resume()
+            self.play_btn.config(text="❚❚ 一時停止")
+        else:
+            p.pause()
+            self.play_btn.config(text="▶ 再生")
+
+    def stop(self):
+        if self.tick_job:
+            self.win.after_cancel(self.tick_job)
+            self.tick_job = None
+        if self.player:
+            self.player.stop()
+            self.player = None
+        self.play_btn.config(text="▶ 再生")
+
+    def _tick(self):
+        self.tick_job = None
+        p = self.player
+        if p is None:
+            return
+        f = p.next_frame()
+        if f is not None:
+            self.show_frame(f, p.w, p.h)
+        self.set_pos(p.position())
+        if p.finished():
+            self.stop()
+            return
+        self.tick_job = self.win.after(8, self._tick)
+
+    def seek(self, t):
+        if not self.info:
+            return
+        t = min(max(0.0, t), self.info.duration)
+        was_playing = self.playing()
+        until = self.range_end if (self.range_end and t < self.range_end) else None
+        self.stop()
+        self.set_pos(t)
+        if was_playing:
+            self.play(t, until)
+        else:
+            self.request_still(delay=0)
+
+    def skip(self, d):
+        self.seek(self.pos + d)
+
+    def _on_seek_drag(self):
+        if self.seeking and self.info:
+            t = self.pos_var.get()
+            self.time_var.set(f"{fmt_time(t)} / {fmt_time(self.info.duration)}")
+            if self.player is None:
+                self.pos = t
+                self.app.set_playhead(t)
+                self.request_still(delay=40)
+
+    def _on_seek_release(self):
+        self.seeking = False
+        self.seek(self.pos_var.get())
+
+    def mark(self, key):
+        if self.info:
+            self.app.set_time(key, round(self.pos, 3))
+
+    def close(self):
+        self.stop()
+        self.still_seq += 1
+        self.app.player_win = None
+        self.app.set_playhead(None)
+        self.win.destroy()
 
 
 # ---------------------------------------------------------------- GUI
@@ -455,8 +1028,8 @@ class App:
     def __init__(self, root):
         self.root = root
         root.title(f"QuickTrim {APP_VERSION} - 切り出し＆軽量変換")
-        root.geometry("840x730")
-        root.minsize(760, 710)
+        root.geometry("840x745")
+        root.minsize(760, 730)
         icon = resource_path("icon.ico")
         if icon:
             try:
@@ -487,6 +1060,8 @@ class App:
         self.wave_seq = 0
         self.wave_redraw_job = None
         self.wave_drag = None
+        self.player_win = None
+        self.playhead = None      # 再生ウィンドウの再生位置（波形に白い線で出す）
         self.settings = load_settings()
 
         self._build()
@@ -564,21 +1139,32 @@ class App:
 
         of = ttk.LabelFrame(self.root, text="出力設定")
         of.pack(fill="x", **pad)
-        ttk.Label(of, text="画質").grid(row=0, column=0, padx=6, pady=4, sticky="w")
+        ttk.Label(of, text="形式").grid(row=0, column=0, padx=6, pady=4, sticky="w")
+        fmt = self.settings.get("format")
+        self.out_format = tk.StringVar(value=fmt if fmt in OUT_FORMATS else DEFAULT_FORMAT)
+        ff = ttk.Frame(of)
+        ff.grid(row=0, column=1, columnspan=3, sticky="w")
+        fcb = ttk.Combobox(ff, textvariable=self.out_format, values=list(OUT_FORMATS), state="readonly", width=34)
+        fcb.pack(side="left")
+        fcb.bind("<<ComboboxSelected>>", lambda e: self.update_format_hint())
+        self.format_hint = tk.StringVar(value="")
+        ttk.Label(ff, textvariable=self.format_hint, foreground="#667").pack(side="left", padx=12)
+        ttk.Label(of, text="画質").grid(row=1, column=0, padx=6, pady=4, sticky="w")
         preset = self.settings.get("preset")
         self.preset = tk.StringVar(value=preset if preset in PRESETS else DEFAULT_PRESET)
-        ttk.Combobox(of, textvariable=self.preset, values=list(PRESETS), state="readonly",
-                     width=16).grid(row=0, column=1, sticky="w")
+        pcb = ttk.Combobox(of, textvariable=self.preset, values=list(PRESETS), state="readonly", width=16)
+        pcb.grid(row=1, column=1, sticky="w")
+        pcb.bind("<<ComboboxSelected>>", lambda e: self.update_format_hint())
         self.limit1080 = tk.BooleanVar(value=self.settings.get("limit1080", True))
         ttk.Checkbutton(of, text="フルHDを超える動画は 1920x1080（縦動画は 1080x1920）に縮小",
-                        variable=self.limit1080).grid(row=0, column=2, columnspan=2, padx=12, sticky="w")
-        ttk.Label(of, text="保存先").grid(row=1, column=0, padx=6, pady=4, sticky="w")
+                        variable=self.limit1080).grid(row=1, column=2, columnspan=2, padx=12, sticky="w")
+        ttk.Label(of, text="保存先").grid(row=2, column=0, padx=6, pady=4, sticky="w")
         self.custom_outdir = self.settings.get("outdir") if os.path.isdir(self.settings.get("outdir") or "") else None
         self.outdir = tk.StringVar(value=self.custom_outdir or "（元ファイルと同じフォルダ）")
-        ttk.Entry(of, textvariable=self.outdir, state="readonly").grid(row=1, column=1, columnspan=2,
+        ttk.Entry(of, textvariable=self.outdir, state="readonly").grid(row=2, column=1, columnspan=2,
                                                                        sticky="ew", padx=(0, 4))
         ob = ttk.Frame(of)
-        ob.grid(row=1, column=3, padx=6)
+        ob.grid(row=2, column=3, padx=6)
         ttk.Button(ob, text="変更…", command=self.choose_outdir).pack(side="left")
         ttk.Button(ob, text="元に戻す", command=self.reset_outdir).pack(side="left", padx=(4, 0))
         of.columnconfigure(2, weight=1)
@@ -589,6 +1175,7 @@ class App:
         self.go_btn.pack(side="left")
         self.cancel_btn = ttk.Button(bf, text="中止", command=self.cancel, state="disabled")
         self.cancel_btn.pack(side="left", padx=8)
+        ttk.Button(bf, text="▶ プレビュー再生", command=self.open_player).pack(side="left", padx=(16, 0))
         ttk.Button(bf, text="ライセンス", command=self.show_licenses).pack(side="right")
         self.open_btn = ttk.Button(bf, text="出力フォルダを開く", command=self.open_folder, state="disabled")
         self.open_btn.pack(side="right", padx=8)
@@ -617,7 +1204,25 @@ class App:
 
     def persist(self):
         save_settings({"preset": self.preset.get(), "limit1080": bool(self.limit1080.get()),
-                       "outdir": self.custom_outdir})
+                       "outdir": self.custom_outdir, "format": self.out_format.get()})
+
+    def fmt_key(self):
+        return OUT_FORMATS.get(self.out_format.get(), "auto")
+
+    def update_format_hint(self):
+        """出力形式の横に、実際に何が出力されるかを出す。"""
+        fmt, preset = self.fmt_key(), self.preset.get()
+        if fmt == "mp3":
+            text = f"→ .mp3（{MP3_BITRATE.get(preset, '192k')}bps）"
+        elif fmt == "m4a":
+            text = f"→ .m4a（AAC {PRESETS[preset][3]}bps）"
+        elif self.info:
+            text = "→ .mp4（H.264 + AAC）" if self.info.has_video else f"→ .m4a（AAC {PRESETS[preset][3]}bps）"
+        else:
+            text = ""
+        if self.info and fmt in ("mp3", "m4a") and not self.info.has_audio:
+            text = "⚠ この動画には音声がありません"
+        self.format_hint.set(text)
 
     # ---- ファイル読み込み
     def on_drop(self, event):
@@ -669,7 +1274,7 @@ class App:
                 extra.append("音声なし")
             kind = f"動画 {w}x{h}" + (" " + " ".join(extra) if extra else "")
         else:
-            kind = "音声 → m4a で出力"
+            kind = "音声のみ"
         self.info_var.set(f"{os.path.basename(path)}   [{kind} / {fmt_time(info.duration)}]")
         self.drop.config(text=os.path.basename(path) + "\n（別のファイルをドロップで差し替え）")
         for key in ("start", "end"):
@@ -682,10 +1287,13 @@ class App:
         self.progress["value"] = 0
         self.open_btn.config(state="disabled")
         self.status.set("開始・終了を指定して「変換開始」を押してください")
+        self.update_format_hint()
         if not info.has_video:
             for lbl in self.thumb_lbl.values():
                 lbl.config(image="", text="（音声ファイル）", width=40, height=10)
         self.start_wave()
+        if self.player_win:
+            self.player_win.load_file()
 
     # ---- 時間操作
     def set_time(self, key, sec):
@@ -976,8 +1584,34 @@ class App:
                            font=("Yu Gothic UI", 11, "bold" if msg == "音声なし" else "normal"))
         for x, col in ((sx, c["start"]), (ex, c["end"])):
             cv.create_line(x, 0, x, h, fill=col, width=2)
+        if self.playhead is not None:
+            px = x0 + (x1 - x0) * self.playhead / dur
+            cv.create_line(px, 0, px, h, fill="#ffffff", width=1, tags="playhead")
         cv.create_polygon(sx - 6, 0, sx + 6, 0, sx, 8, fill=c["start"], outline="")
         cv.create_polygon(ex - 6, h, ex + 6, h, ex, h - 8, fill=c["end"], outline="")
+
+    def set_playhead(self, t):
+        """再生位置の線を動かす（None で消す）。波形全体は描き直さずに線だけ動かす。"""
+        self.playhead = t
+        cv = self.wave_cv
+        if t is None or not self.info or not cv.find_withtag("playhead"):
+            self.schedule_wave_redraw()
+            return
+        x0, x1 = self.wave_span()
+        px = x0 + (x1 - x0) * t / max(self.info.duration, 1e-6)
+        cv.coords("playhead", px, 0, px, cv.winfo_height())
+
+    def open_player(self):
+        if not self.info:
+            messagebox.showinfo("QuickTrim", "先にファイルをドロップしてください。")
+            return
+        if self.player_win is None:
+            self.player_win = PlayerWindow(self)
+            self.root.update_idletasks()
+        else:
+            self.player_win.win.deiconify()
+            self.player_win.win.lift()
+        self.player_win.play_range()
 
     def _wave_x_to_time(self, x):
         x0, x1 = self.wave_span()
@@ -1038,11 +1672,15 @@ class App:
             return
         self.persist()
         stem = os.path.splitext(os.path.basename(self.path))[0]
-        ext = ".mp4" if self.info.has_video else ".m4a"
+        kind = output_kind(self.info, self.fmt_key())
+        if kind in ("mp3", "m4a") and not self.info.has_audio:
+            messagebox.showwarning("QuickTrim", "この動画には音声がないため、mp3 / m4a には出力できません。")
+            return
+        ext = "." + kind
         tag = f"{fmt_time(start).replace(':', '')[:6]}-{fmt_time(end).replace(':', '')[:6]}"
         out = unique_path(os.path.join(folder, f"{stem}_{tag}{ext}"))
         cmds = build_commands(self.ffmpeg, self.path, self.info, start, length, out, self.encoder,
-                              self.preset.get(), self.limit1080.get(), self.cuda_ok)
+                              self.preset.get(), self.limit1080.get(), self.cuda_ok, self.fmt_key())
         self.set_busy(True)
         self.open_btn.config(state="disabled")
         self.progress["value"] = 0
@@ -1141,6 +1779,8 @@ class App:
                     pass
             if self.current_out:
                 self._remove_partial(self.current_out)
+        if self.player_win:
+            self.player_win.close()
         self.wave_seq += 1  # 波形の読み込み中なら ffmpeg を止める
         self.thumb_cache_seq += 1  # サムネイル一覧の作成も止める
         for proc in self.thumb_proc.values():
