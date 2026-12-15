@@ -8,6 +8,7 @@
 import json
 import math
 from array import array
+import ctypes
 import os
 import queue
 import re
@@ -25,7 +26,7 @@ try:
 except ImportError:
     HAS_DND = False
 
-APP_VERSION = "1.4"
+APP_VERSION = "1.4.1"
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 SETTINGS_PATH = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "QuickTrim", "settings.json")
 
@@ -377,7 +378,83 @@ def _wave_segment(ffmpeg, path, start, length, per, out, stop):
             proc.kill()
 
 
-def read_wave_peaks(ffmpeg, path, duration, on_update=None, should_stop=None):
+_ssd_cache = {}
+
+
+def is_ssd(path):
+    """ファイルのあるドライブが SSD（シークの遅れが無い）と確認できたら True。
+
+    HDD・USB 接続（多くは判別できない）・ネットワークなど、確認できないときは False。
+    HDD で複数の ffmpeg が同じファイルのあちこちを読むとヘッドの移動が増え、1 本で順に読むより 2.5 倍遅くなるため。
+    """
+    drive = os.path.splitdrive(os.path.abspath(path))[0].upper()
+    if len(drive) != 2 or drive[1] != ":" or os.name != "nt":
+        return False
+    if drive in _ssd_cache:
+        return _ssd_cache[drive]
+    result = False
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.restype = ctypes.c_void_p
+        if k32.GetDriveTypeW(drive + "\\") == 3:  # DRIVE_FIXED
+            h = k32.CreateFileW("\\\\.\\" + drive, 0, 3, None, 3, 0, None)
+            if h and h != ctypes.c_void_p(-1).value:
+                query = (ctypes.c_uint32 * 3)(7, 0, 0)   # StorageDeviceSeekPenaltyProperty, PropertyStandardQuery
+                out = (ctypes.c_uint32 * 3)()             # Version, Size, IncursSeekPenalty
+                ret = ctypes.c_uint32()
+                ok = k32.DeviceIoControl(ctypes.c_void_p(h), 0x2D1400, query, ctypes.sizeof(query), out,
+                                         ctypes.sizeof(out), ctypes.byref(ret), None)
+                k32.CloseHandle(ctypes.c_void_p(h))
+                result = bool(ok) and (out[2] & 0xFF) == 0
+    except (OSError, AttributeError, ValueError):
+        result = False
+    _ssd_cache[drive] = result
+    return result
+
+
+WAVE_CACHE_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "QuickTrim", "wavecache")
+WAVE_CACHE_KEEP = 300
+
+
+def _wave_cache_path(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    import hashlib
+    key = f"{os.path.abspath(path).lower()}|{st.st_size}|{st.st_mtime_ns}|{WAVE_RATE}|{WAVE_BINS}"
+    return os.path.join(WAVE_CACHE_DIR, hashlib.sha1(key.encode("utf-8")).hexdigest() + ".json")
+
+
+def load_wave_cache(path):
+    """前に作った波形（同じパス・大きさ・更新日時のとき）。無ければ None。"""
+    p = _wave_cache_path(path)
+    try:
+        with open(p, encoding="utf-8") as f:
+            d = json.load(f)
+        os.utime(p)  # 使ったものを新しく見せる（古いものから消すため）
+        return d["peaks"], d["spb"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def save_wave_cache(path, peaks, spb):
+    p = _wave_cache_path(path)
+    if not p or not peaks or any(v is None for v in peaks):
+        return
+    try:
+        os.makedirs(WAVE_CACHE_DIR, exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump({"spb": spb, "peaks": peaks}, f, separators=(",", ":"))
+        files = sorted((os.path.join(WAVE_CACHE_DIR, n) for n in os.listdir(WAVE_CACHE_DIR)),
+                       key=os.path.getmtime, reverse=True)
+        for old in files[WAVE_CACHE_KEEP:]:
+            os.remove(old)
+    except OSError:
+        pass
+
+
+def read_wave_peaks(ffmpeg, path, duration, on_update=None, should_stop=None, workers=WAVE_WORKERS):
     """先頭の音声トラックを 8kHz モノラルの 16bit PCM で受け取り、区間ごとのピーク(0〜32768)を返す。
 
     長いファイルは時間で分割して ffmpeg を並列に動かす（デコードが律速なので約3倍速くなる）。
@@ -389,7 +466,7 @@ def read_wave_peaks(ffmpeg, path, duration, on_update=None, should_stop=None):
     per = max(1, math.ceil(total / WAVE_BINS))
     sec_per_bin = per / WAVE_RATE
     nbins = math.ceil(total / per)
-    nseg = max(1, min(WAVE_WORKERS, int(duration // WAVE_MIN_SEGMENT), nbins))
+    nseg = max(1, min(workers, int(duration // WAVE_MIN_SEGMENT), nbins))
     # 区間の境目はピークの区間に揃える。最後の区間は終わりまで読む（長さの誤差を吸収）
     bounds = [nbins * k // nseg for k in range(nseg + 1)]
     outs = [[] for _ in range(nseg)]
@@ -1105,7 +1182,8 @@ class App:
             self.scales[key].config(to=info.duration)
             self.thumb_shown[key] = ("none", 0)
             self.thumb_want[key] = None
-        self.start_thumb_cache()
+        self.thumb_cache_seq += 1   # 前のファイルの一覧作りを止める。新しい一覧は波形ができてから
+        self.thumb_cache = None
         self.set_time("start", 0)
         self.set_time("end", info.duration)
         self.progress["value"] = 0
@@ -1308,10 +1386,15 @@ class App:
         self.wave = None
         if not self.info.has_audio:
             self.wave_state = "noaudio"
+            self.start_thumb_cache()
         else:
-            self.wave_state = "loading"
-            args = (self.wave_seq, self.path, self.info.duration)
-            threading.Thread(target=self._wave_worker, args=args, daemon=True).start()
+            cached = load_wave_cache(self.path)
+            if cached:
+                self._set_wave(self.wave_seq, cached[0], cached[1], "ready")
+            else:
+                self.wave_state = "loading"
+                args = (self.wave_seq, self.path, self.info.duration)
+                threading.Thread(target=self._wave_worker, args=args, daemon=True).start()
         self.schedule_wave_redraw()
 
     def _wave_worker(self, seq, path, duration):
@@ -1321,13 +1404,15 @@ class App:
             except (tk.TclError, RuntimeError):
                 pass  # ウィンドウを閉じた後
         try:
+            workers = WAVE_WORKERS if is_ssd(path) else 1
             res = read_wave_peaks(self.ffmpeg, path, duration, lambda p, s: post(p, s, "loading"),
-                                  lambda: seq != self.wave_seq)
+                                  lambda: seq != self.wave_seq, workers=workers)
         except Exception:
             res = False
         if res is None:
             return  # 別のファイルに切り替わった
         if res and res[0]:
+            save_wave_cache(path, res[0], res[1])
             post(res[0], res[1], "ready")
         else:
             post(None, 0, "error")
@@ -1338,6 +1423,9 @@ class App:
         self.wave = (peaks, spb) if peaks else None
         self.wave_state = state
         self.schedule_wave_redraw()
+        if state in ("ready", "error"):
+            # サムネイル一覧は波形の後に作る（同時だと同じファイルを取り合い、HDD では波形が大幅に遅れる）
+            self.start_thumb_cache()
 
     def schedule_wave_redraw(self):
         if self.wave_redraw_job is None:
