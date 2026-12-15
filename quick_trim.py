@@ -26,7 +26,7 @@ try:
 except ImportError:
     HAS_DND = False
 
-APP_VERSION = "1.6.1"
+APP_VERSION = "1.7"
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 SETTINGS_PATH = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "QuickTrim", "settings.json")
 
@@ -39,6 +39,15 @@ PRESETS = {
 DEFAULT_PRESET = "標準（おすすめ）"
 # 音声だけ取り出すときの mp3 のビットレート（画質プリセットに合わせる）
 MP3_BITRATE = {"高画質": "320k", "標準（おすすめ）": "192k", "軽量": "128k"}
+# 音声のビットレート: 表示名 → "source"（元と同じ）/ "preset"（画質に合わせる）/ kbps
+AUDIO_BITRATES = {
+    "元と同じ（おすすめ）": "source",
+    "画質に合わせる": "preset",
+    "320 kbps": 320, "256 kbps": 256, "192 kbps": 192, "160 kbps": 160, "128 kbps": 128, "96 kbps": 96,
+}
+DEFAULT_AUDIO_BITRATE = "元と同じ（おすすめ）"
+AUDIO_KBPS_MIN, AUDIO_KBPS_MAX = 32, 320   # wav などの元が 320k より大きいときは 320k にする
+MP3_KBPS = (32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)  # mp3 で使える値
 # 出力形式: 表示名 → 内部名
 OUT_FORMATS = {
     "自動（動画→mp4／音声→m4a）": "auto",
@@ -138,6 +147,7 @@ class MediaInfo:
         self.rotation = 0                 # 表示時の回転（ffmpeg 表示値, 0/90/180/270）
         self.has_video = False
         self.has_audio = False
+        self.audio_kbps = 0               # 先頭の音声トラックのビットレート（分からなければ 0）
 
     @property
     def display_size(self):
@@ -178,9 +188,38 @@ def probe(ffmpeg, path):
                 if rm:
                     info.rotation = int(round(float(rm.group(1)))) % 360
                     break
-        elif "Audio:" in line:
+        elif "Audio:" in line and not info.has_audio:
             info.has_audio = True
+            am = re.search(r"(\d+)\s*kb/s", line)
+            if am:
+                info.audio_kbps = int(am.group(1))
+    if info.has_audio and not info.has_video and not info.audio_kbps:
+        # 音声だけのファイルで、ストリームにビットレートが無いとき（opus など）は全体の値を使う
+        bm = re.search(r"Duration:.*?bitrate:\s*(\d+)\s*kb/s", text)
+        if bm:
+            info.audio_kbps = int(bm.group(1))
     return info
+
+
+def audio_kbps(info, choice, preset, kind):
+    """出力する音声のビットレート(kbps)と、その決め方の説明。
+
+    choice は AUDIO_BITRATES の値。"source" で元が分からないときは画質に合わせる。
+    """
+    note = ""
+    if choice == "source" and info.audio_kbps:
+        k = info.audio_kbps
+        note = "元と同じ" if k <= AUDIO_KBPS_MAX else f"元は {k}kbps のため上限"
+    elif isinstance(choice, int):
+        k = choice
+    else:
+        k = int((MP3_BITRATE[preset] if kind == "mp3" else PRESETS[preset][3]).rstrip("k"))
+        note = "元が不明のため画質に合わせる" if choice == "source" else "画質に合わせる"
+    k = min(max(k, AUDIO_KBPS_MIN), AUDIO_KBPS_MAX)
+    if kind == "mp3":
+        # mp3 は決まった値しか使えないので、元を下回らない一番近い値にする（3% の誤差は許す）
+        k = next((r for r in MP3_KBPS if r >= k * 0.97), MP3_KBPS[-1])
+    return k, note
 
 
 def fmt_time(sec):
@@ -294,18 +333,19 @@ def output_kind(info, fmt):
     return "mp4" if info.has_video else "m4a"
 
 
-def build_commands(ffmpeg, path, info, start, length, out, enc, preset, limit1080, cuda_ok, fmt="auto"):
-    """実行候補のコマンドを優先順に返す（先頭が失敗したら次を試す）。"""
-    abr = PRESETS[preset][3]
+def build_commands(ffmpeg, path, info, start, length, out, enc, preset, limit1080, cuda_ok, fmt="auto",
+                   abitrate="source"):
+    """実行候補のコマンドを優先順に返す（先頭が失敗したら次を試す）。abitrate は AUDIO_BITRATES の値。"""
     head = [ffmpeg, "-hide_banner", "-y"]
     seek = ["-ss", f"{start:.3f}"]
     tail = ["-progress", "pipe:1", "-nostats", out]
 
     kind = output_kind(info, fmt)
+    abr = f"{audio_kbps(info, abitrate, preset, kind)[0]}k"
     if kind == "mp3":
         # mp3 は 2ch まで。5.1ch などもステレオにまとめる
         return [("CPU", head + seek + ["-i", path, "-t", f"{length:.3f}", "-map", "0:a:0", "-vn", "-ac", "2",
-                                       "-c:a", "libmp3lame", "-b:a", MP3_BITRATE[preset], "-id3v2_version", "3"]
+                                       "-c:a", "libmp3lame", "-b:a", abr, "-id3v2_version", "3"]
                  + tail)]
     if kind == "m4a":
         return [("CPU", head + seek + ["-i", path, "-t", f"{length:.3f}", "-map", "0:a:0", "-vn",
@@ -1088,9 +1128,17 @@ class App:
         ttk.Label(of, text="画質").grid(row=1, column=0, padx=6, pady=4, sticky="w")
         preset = self.settings.get("preset")
         self.preset = tk.StringVar(value=preset if preset in PRESETS else DEFAULT_PRESET)
-        pcb = ttk.Combobox(of, textvariable=self.preset, values=list(PRESETS), state="readonly", width=16)
-        pcb.grid(row=1, column=1, sticky="w")
+        qf = ttk.Frame(of)
+        qf.grid(row=1, column=1, sticky="w")
+        pcb = ttk.Combobox(qf, textvariable=self.preset, values=list(PRESETS), state="readonly", width=16)
+        pcb.pack(side="left")
         pcb.bind("<<ComboboxSelected>>", lambda e: self.update_format_hint())
+        ttk.Label(qf, text="音声").pack(side="left", padx=(14, 6))
+        ab = self.settings.get("abitrate")
+        self.abitrate = tk.StringVar(value=ab if ab in AUDIO_BITRATES else DEFAULT_AUDIO_BITRATE)
+        acb = ttk.Combobox(qf, textvariable=self.abitrate, values=list(AUDIO_BITRATES), state="readonly", width=18)
+        acb.pack(side="left")
+        acb.bind("<<ComboboxSelected>>", lambda e: self.update_format_hint())
         self.limit1080 = tk.BooleanVar(value=self.settings.get("limit1080", True))
         ttk.Checkbutton(of, text="フルHDを超える動画は 1920x1080（縦動画は 1080x1920）に縮小",
                         variable=self.limit1080).grid(row=1, column=2, columnspan=2, padx=12, sticky="w")
@@ -1146,24 +1194,33 @@ class App:
 
     def persist(self):
         save_settings({"preset": self.preset.get(), "limit1080": bool(self.limit1080.get()),
-                       "outdir": self.custom_outdir, "format": self.out_format.get()})
+                       "outdir": self.custom_outdir, "format": self.out_format.get(),
+                       "abitrate": self.abitrate.get()})
 
     def fmt_key(self):
         return OUT_FORMATS.get(self.out_format.get(), "auto")
 
+    def abitrate_key(self):
+        return AUDIO_BITRATES.get(self.abitrate.get(), "source")
+
     def update_format_hint(self):
-        """出力形式の横に、実際に何が出力されるかを出す。"""
-        fmt, preset = self.fmt_key(), self.preset.get()
-        if fmt == "mp3":
-            text = f"→ .mp3（{MP3_BITRATE.get(preset, '192k')}bps）"
-        elif fmt == "m4a":
-            text = f"→ .m4a（AAC {PRESETS[preset][3]}bps）"
-        elif self.info:
-            text = "→ .mp4（H.264 + AAC）" if self.info.has_video else f"→ .m4a（AAC {PRESETS[preset][3]}bps）"
+        """出力形式の横に、実際に何が出力されるかを出す（音声のビットレートも）。"""
+        fmt, preset, choice = self.fmt_key(), self.preset.get(), self.abitrate_key()
+        info = self.info
+        if not info:
+            text = {"mp3": "→ .mp3", "m4a": "→ .m4a（AAC）"}.get(fmt, "")
         else:
-            text = ""
-        if self.info and fmt in ("mp3", "m4a") and not self.info.has_audio:
-            text = "⚠ この動画には音声がありません"
+            kind = output_kind(info, fmt)
+            text = {"mp3": "→ .mp3", "m4a": "→ .m4a（AAC", "mp4": "→ .mp4（H.264 + AAC"}[kind]
+            if info.has_audio:
+                k, note = audio_kbps(info, choice, preset, kind)
+                text += ("（" if kind == "mp3" else " ") + f"{k}kbps" + (f"・{note}" if note else "") + "）"
+            elif kind == "mp4":
+                text += "・音声なし）"
+            else:
+                text += "）" if kind == "m4a" else ""
+            if fmt in ("mp3", "m4a") and not info.has_audio:
+                text = "⚠ この動画には音声がありません"
         self.format_hint.set(text)
 
     # ---- ファイル読み込み
@@ -1218,6 +1275,8 @@ class App:
             kind = f"動画 {w}x{h}" + (" " + " ".join(extra) if extra else "")
         else:
             kind = "音声のみ"
+        if info.has_audio and info.audio_kbps:
+            kind += f"  音声 {info.audio_kbps}kbps"
         self.info_var.set(f"{os.path.basename(path)}   [{kind} / {fmt_time(info.duration)}]")
         self.drop.config(text=os.path.basename(path) + "\n（別のファイルをドロップで差し替え）")
         for key in ("start", "end", "play"):
@@ -2092,7 +2151,8 @@ class App:
         tag = f"{fmt_time(start).replace(':', '')[:6]}-{fmt_time(end).replace(':', '')[:6]}"
         out = unique_path(os.path.join(folder, f"{stem}_{tag}{ext}"))
         cmds = build_commands(self.ffmpeg, self.path, self.info, start, length, out, self.encoder,
-                              self.preset.get(), self.limit1080.get(), self.cuda_ok, self.fmt_key())
+                              self.preset.get(), self.limit1080.get(), self.cuda_ok, self.fmt_key(),
+                              self.abitrate_key())
         self.set_busy(True)
         self.open_btn.config(state="disabled")
         self.progress["value"] = 0
