@@ -26,7 +26,7 @@ try:
 except ImportError:
     HAS_DND = False
 
-APP_VERSION = "1.6"
+APP_VERSION = "1.6.1"
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 SETTINGS_PATH = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "QuickTrim", "settings.json")
 
@@ -57,6 +57,7 @@ WAVE_MIN_SEGMENT = 120   # 1つの ffmpeg に任せる最短の秒数（短い�
 WAVE_ZOOM_MIN_SPAN = 0.5
 WAVE_ZOOM_STEP = 1.5
 WAVE_DETAIL_DELAY_MS = 150
+WAVE_GRAB_PX = 6          # 開始・終了の線をつかめる距離（ピクセル）
 # サムネイルの一覧（ドラッグ中にすぐ出す用）: 最大枚数、最小間隔(秒)、並列数
 THUMB_CACHE_MAX = 120
 THUMB_CACHE_MIN_STEP = 0.5
@@ -1019,15 +1020,15 @@ class App:
         wf = ttk.Frame(tf)
         wf.grid(row=0, column=1, sticky="ew", padx=6, pady=(2, 0))
         wf.columnconfigure(0, weight=1)
-        self.wave_cv = tk.Canvas(wf, height="66p", bg=WAVE_COLORS["bg"], highlightthickness=0,
-                                 cursor="sb_h_double_arrow")
+        self.wave_cv = tk.Canvas(wf, height="66p", bg=WAVE_COLORS["bg"], highlightthickness=0)
         self.wave_cv.grid(row=0, column=0, sticky="ew")
         self.wave_sb = ttk.Scrollbar(wf, orient="horizontal", command=self.on_wave_scroll)
         self.wave_sb.grid(row=1, column=0, sticky="ew")
         self.wave_cv.bind("<Configure>", lambda e: self.schedule_wave_redraw())
         self.wave_cv.bind("<Button-1>", self.on_wave_press)
         self.wave_cv.bind("<B1-Motion>", self.on_wave_drag)
-        self.wave_cv.bind("<ButtonRelease-1>", lambda e: setattr(self, "wave_drag", None))
+        self.wave_cv.bind("<ButtonRelease-1>", self.on_wave_release)
+        self.wave_cv.bind("<Motion>", self.on_wave_motion)
         self.wave_cv.bind("<MouseWheel>", self.on_wave_wheel)
         self.wave_sb.bind("<MouseWheel>", self.on_wave_wheel)
         for b in (2, 3):
@@ -1068,7 +1069,7 @@ class App:
         ttk.Label(lf, textvariable=self.len_var).pack(side="left")
         self.fit_btn = ttk.Button(lf, text="音声の前後に合わせる", command=self.fit_to_audio, takefocus=False)
         self.fit_btn.pack(side="left", padx=12)
-        ttk.Label(lf, text="波形: クリック／ドラッグで近い方の位置を移動、ホイールで拡大・縮小、"
+        ttk.Label(lf, text="波形: クリックで再生位置を移動、緑・赤の線はドラッグで移動、ホイールで拡大・縮小、"
                            "Shift+ホイール・右ドラッグで左右に移動", foreground="#667"
                   ).pack(side="right")
 
@@ -2007,16 +2008,37 @@ class App:
         """波形で指した時刻の丸め。拡大しているときは細かく。"""
         return round(t, 3 if self.view and self.view[1] - self.view[0] < 60 else 2)
 
+    def _wave_marker_at(self, x):
+        """x の近く（WAVE_GRAB_PX 以内）にある開始・終了の線。無ければ None。"""
+        x0, x1 = self.wave_span()
+        vs, ve = self.wave_view()
+        best = None
+        for key in ("start", "end"):
+            mx = self._t2x(self.vars[key].get(), x0, x1, vs, ve)
+            d = abs(mx - x)
+            if x0 - 0.5 <= mx <= x1 + 0.5 and d <= WAVE_GRAB_PX and (best is None or d < best[0]):
+                best = (d, key)
+        return best[1] if best else None
+
+    def on_wave_motion(self, event):
+        """開始・終了の線の上ではカーソルを左右の矢印にする。"""
+        if self.wave_drag:
+            return
+        grab = self.info and self._wave_marker_at(event.x)
+        cur = "sb_h_double_arrow" if grab else "hand2" if self.info else ""
+        if self.wave_cv.cget("cursor") != cur:
+            self.wave_cv.config(cursor=cur)
+
     def on_wave_press(self, event):
+        """波形のクリック: 開始・終了の線をつかんだらその線を、それ以外は再生位置を動かす。"""
         if not self.info or self.busy:
             return
-        t = self._wave_x_to_time(event.x)
-        s, e = self.vars["start"].get(), self.vars["end"].get()
-        if abs(t - s) < abs(t - e) or (abs(t - s) == abs(t - e) and t < s):
-            self.wave_drag = "start"
-        else:
-            self.wave_drag = "end"
-        self.set_time(self.wave_drag, self._wave_round(t))
+        self.wave_drag = self._wave_marker_at(event.x) or "play"
+        self.set_time(self.wave_drag, self._wave_round(self._wave_x_to_time(event.x)))
+
+    def on_wave_release(self, event):
+        self.wave_drag = None
+        self.on_wave_motion(event)
 
     def on_wave_drag(self, event):
         if self.wave_drag and self.info and not self.busy:
