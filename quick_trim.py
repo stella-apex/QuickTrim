@@ -26,7 +26,7 @@ try:
 except ImportError:
     HAS_DND = False
 
-APP_VERSION = "1.7"
+APP_VERSION = "1.7.1"
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 SETTINGS_PATH = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "QuickTrim", "settings.json")
 
@@ -936,8 +936,8 @@ class App:
     def __init__(self, root):
         self.root = root
         root.title(f"QuickTrim {APP_VERSION} - 切り出し＆軽量変換")
-        root.geometry("1060x815")
-        root.minsize(1000, 800)
+        root.geometry("1060x845")
+        root.minsize(1000, 830)
         icon = resource_path("icon.ico")
         if icon:
             try:
@@ -1039,14 +1039,19 @@ class App:
         self.stop_btn.pack(side="left", padx=(6, 0))
         self.play_time = tk.StringVar(value="")
         ttk.Label(pf, textvariable=self.play_time, font=("Consolas", 10)).pack(side="left", padx=10)
+        # 再生ボタンの段のすぐ下に「ここを開始に／終了に」
+        mf = ttk.Frame(self.root)
+        mf.pack(fill="x", padx=15, pady=(2, 2))
         self.mark_btns = {
-            "end": ttk.Button(pf, text="ここを終了に (E)", command=lambda: self.mark("end"), state="disabled"),
-            "start": ttk.Button(pf, text="ここを開始に (S)", command=lambda: self.mark("start"), state="disabled"),
+            "start": ttk.Button(mf, text="ここを開始に (S)", width=20, command=lambda: self.mark("start"),
+                                state="disabled"),
+            "end": ttk.Button(mf, text="ここを終了に (E)", width=20, command=lambda: self.mark("end"),
+                              state="disabled"),
         }
-        self.mark_btns["end"].pack(side="right")
-        self.mark_btns["start"].pack(side="right", padx=6)
+        self.mark_btns["start"].pack(side="left")
+        self.mark_btns["end"].pack(side="left", padx=(6, 0))
         # Space でボタン自身も押されて二重に動かないよう、フォーカスを取らせない
-        for w in pf.winfo_children():
+        for w in pf.winfo_children() + mf.winfo_children():
             if isinstance(w, ttk.Button):
                 w.configure(takefocus=False)
 
