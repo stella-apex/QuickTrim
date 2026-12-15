@@ -26,7 +26,7 @@ try:
 except ImportError:
     HAS_DND = False
 
-APP_VERSION = "1.5"
+APP_VERSION = "1.6"
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 SETTINGS_PATH = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "QuickTrim", "settings.json")
 
@@ -53,6 +53,10 @@ WAVE_RATE = 8000
 WAVE_BINS = 4000
 WAVE_WORKERS = 4         # 並列に動かす ffmpeg の数（HDD でのシーク増を考えて控えめ）
 WAVE_MIN_SEGMENT = 120   # 1つの ffmpeg に任せる最短の秒数（短いファイルは分割しない）
+# 波形の拡大表示: 表示できる最短の幅(秒)、1 回の拡大率、細かい波形を読み始めるまでの待ち(ms)
+WAVE_ZOOM_MIN_SPAN = 0.5
+WAVE_ZOOM_STEP = 1.5
+WAVE_DETAIL_DELAY_MS = 150
 # サムネイルの一覧（ドラッグ中にすぐ出す用）: 最大枚数、最小間隔(秒)、並列数
 THUMB_CACHE_MAX = 120
 THUMB_CACHE_MIN_STEP = 0.5
@@ -924,7 +928,15 @@ class App:
         self.wave_seq = 0
         self.wave_redraw_job = None
         self.wave_drag = None
-        self.player = None        # 再生中（一時停止中も含む）の Player。再生は「再生」の欄に出し、開始〜終了の間だけ
+        self.wave_pan = None      # 右／中ボタンで波形を引っぱって動かしている途中 (x, 表示の左端)
+        self.view = None          # 波形の表示範囲 (開始秒, 終了秒)。None は全体
+        self.wave_detail = None   # 拡大時の細かい波形 (開始秒, 終了秒, peaks, 1区間の秒数)
+        self.detail_seq = 0
+        self.detail_stop = None
+        self.detail_job = None
+        self.detail_loading = False
+        self.detail_failed = None
+        self.player = None       # 再生中（一時停止中も含む）の Player。再生は「再生」の欄に出し、開始〜終了の間だけ
         self.play_img = None
         self.play_job = None
         self.replay_job = None    # 位置を動かした後、少し待ってから再生し直すタイマー
@@ -1003,14 +1015,39 @@ class App:
         self.vars = {k: tk.DoubleVar(value=0) for k in ("start", "end", "play")}
         self.txts = {k: tk.StringVar(value=fmt_time(0)) for k in ("start", "end", "play")}
         self.scales = {}
-        ttk.Label(tf, text="波形", width=4).grid(row=0, column=0, sticky="w")
-        self.wave_cv = tk.Canvas(tf, height="66p", bg=WAVE_COLORS["bg"], highlightthickness=0,
+        ttk.Label(tf, text="波形", width=4).grid(row=0, column=0, sticky="nw", pady=(2, 0))
+        wf = ttk.Frame(tf)
+        wf.grid(row=0, column=1, sticky="ew", padx=6, pady=(2, 0))
+        wf.columnconfigure(0, weight=1)
+        self.wave_cv = tk.Canvas(wf, height="66p", bg=WAVE_COLORS["bg"], highlightthickness=0,
                                  cursor="sb_h_double_arrow")
-        self.wave_cv.grid(row=0, column=1, sticky="ew", padx=6, pady=(2, 0))
+        self.wave_cv.grid(row=0, column=0, sticky="ew")
+        self.wave_sb = ttk.Scrollbar(wf, orient="horizontal", command=self.on_wave_scroll)
+        self.wave_sb.grid(row=1, column=0, sticky="ew")
         self.wave_cv.bind("<Configure>", lambda e: self.schedule_wave_redraw())
         self.wave_cv.bind("<Button-1>", self.on_wave_press)
         self.wave_cv.bind("<B1-Motion>", self.on_wave_drag)
         self.wave_cv.bind("<ButtonRelease-1>", lambda e: setattr(self, "wave_drag", None))
+        self.wave_cv.bind("<MouseWheel>", self.on_wave_wheel)
+        self.wave_sb.bind("<MouseWheel>", self.on_wave_wheel)
+        for b in (2, 3):
+            self.wave_cv.bind(f"<Button-{b}>", self.on_wave_pan_press)
+            self.wave_cv.bind(f"<B{b}-Motion>", self.on_wave_pan_drag)
+            self.wave_cv.bind(f"<ButtonRelease-{b}>", lambda e: setattr(self, "wave_pan", None))
+        zf = ttk.Frame(tf)
+        zf.grid(row=0, column=2, columnspan=2, sticky="nw", pady=(2, 0))
+        zb = ttk.Frame(zf)
+        zb.pack(anchor="w")
+        for text, fn in (("＋ 拡大", lambda: self.zoom(WAVE_ZOOM_STEP)), ("－ 縮小", lambda: self.zoom(1 / WAVE_ZOOM_STEP))):
+            ttk.Button(zb, text=text, width=7, command=fn, takefocus=False).pack(side="left", padx=(0, 4))
+        zb2 = ttk.Frame(zf)
+        zb2.pack(anchor="w", pady=(3, 0))
+        ttk.Button(zb2, text="範囲に合わせる", width=13, command=self.zoom_to_range, takefocus=False
+                   ).pack(side="left", padx=(0, 4))
+        ttk.Button(zb2, text="全体", width=5, command=self.zoom_all, takefocus=False).pack(side="left")
+        self.zoom_var = tk.StringVar(value="表示: 全体")
+        ttk.Label(zf, textvariable=self.zoom_var, foreground="#667", font=("Yu Gothic UI", 9)
+                  ).pack(anchor="w", pady=(3, 0))
         for row, (key, label) in enumerate((("start", "開始"), ("end", "終了"), ("play", "再生")), start=1):
             ttk.Label(tf, text=label, width=4).grid(row=row, column=0, sticky="w")
             sc = ttk.Scale(tf, from_=0, to=1, variable=self.vars[key], orient="horizontal",
@@ -1031,7 +1068,8 @@ class App:
         ttk.Label(lf, textvariable=self.len_var).pack(side="left")
         self.fit_btn = ttk.Button(lf, text="音声の前後に合わせる", command=self.fit_to_audio, takefocus=False)
         self.fit_btn.pack(side="left", padx=12)
-        ttk.Label(lf, text="波形をクリック／ドラッグすると、近い方の位置を動かせます", foreground="#667"
+        ttk.Label(lf, text="波形: クリック／ドラッグで近い方の位置を移動、ホイールで拡大・縮小、"
+                           "Shift+ホイール・右ドラッグで左右に移動", foreground="#667"
                   ).pack(side="right")
 
         of = ttk.LabelFrame(self.root, text="出力設定")
@@ -1083,6 +1121,9 @@ class App:
 
         self.root.bind("<Control-o>", lambda e: self.browse())
         self.root.bind("<space>", lambda e: self._key(self.toggle_play))
+        for ks, f in (("plus", WAVE_ZOOM_STEP), ("KP_Add", WAVE_ZOOM_STEP),
+                      ("minus", 1 / WAVE_ZOOM_STEP), ("KP_Subtract", 1 / WAVE_ZOOM_STEP)):
+            self.root.bind(f"<KeyPress-{ks}>", lambda e, f=f: self._key(lambda: self.zoom(f)))
         for k, key in (("s", "start"), ("e", "end")):
             self.root.bind(f"<KeyPress-{k}>", lambda e, key=key: self._key(lambda: self.mark(key)))
             self.root.bind(f"<KeyPress-{k.upper()}>", lambda e, key=key: self._key(lambda: self.mark(key)))
@@ -1391,6 +1432,9 @@ class App:
     def start_wave(self):
         self.wave_seq += 1
         self.wave = None
+        self.view = None
+        self._drop_detail()
+        self._update_zoom_ui()
         if not self.info.has_audio:
             self.wave_state = "noaudio"
             self.start_thumb_cache()
@@ -1430,6 +1474,8 @@ class App:
         self.wave = (peaks, spb) if peaks else None
         self.wave_state = state
         self.schedule_wave_redraw()
+        if state == "ready" and self.view:
+            self._want_detail()
         if state in ("ready", "error"):
             # サムネイル一覧は波形の後に作る（同時だと同じファイルを取り合い、HDD では波形が大幅に遅れる）
             self.start_thumb_cache()
@@ -1452,6 +1498,15 @@ class App:
             pass
         return x0, x1
 
+    def wave_view(self):
+        """波形の表示範囲 (開始秒, 終了秒)。"""
+        if self.view:
+            return self.view
+        return 0.0, max(self.info.duration if self.info else 0, 1e-6)
+
+    def _t2x(self, t, x0, x1, vs, ve):
+        return x0 + (x1 - x0) * (t - vs) / (ve - vs)
+
     def draw_wave(self):
         self.wave_redraw_job = None
         cv, c = self.wave_cv, WAVE_COLORS
@@ -1465,12 +1520,13 @@ class App:
                            fill=c["text"], font=("Yu Gothic UI", 10))
             return
         x0, x1 = self.wave_span()
-        dur = max(info.duration, 1e-6)
+        vs, ve = self.wave_view()
         s, e = self.vars["start"].get(), self.vars["end"].get()
-        sx = x0 + (x1 - x0) * s / dur
-        ex = x0 + (x1 - x0) * e / dur
-        if ex > sx:
-            cv.create_rectangle(sx, 0, ex, h, fill=c["bg_sel"], width=0)
+        sx = self._t2x(s, x0, x1, vs, ve)
+        ex = self._t2x(e, x0, x1, vs, ve)
+        csx, cex = min(max(sx, x0), x1), min(max(ex, x0), x1)
+        if cex > csx:
+            cv.create_rectangle(csx, 0, cex, h, fill=c["bg_sel"], width=0)
         mid = h / 2
         msg = {"noaudio": "音声なし", "loading": "波形を読み込み中…",
                "error": "波形を読み込めませんでした"}.get(self.wave_state)
@@ -1479,17 +1535,28 @@ class App:
             top = max((v for v in peaks if v is not None), default=0) or 1
             amp = (h / 2 - 3)
             n = len(peaks)
+            d = self.wave_detail
+            tpp = (ve - vs) / (x1 - x0)  # 1ピクセルの秒数
             for px in range(int(x0), int(math.ceil(x1))):
-                t0 = (px - x0) / (x1 - x0) * dur
-                t1 = (px + 1 - x0) / (x1 - x0) * dur
-                i0 = int(t0 / spb)
-                if i0 >= n:
-                    break
-                i1 = min(n, max(i0 + 1, int(math.ceil(t1 / spb))))
-                vals = [p for p in peaks[i0:i1] if p is not None]
+                t0 = vs + (px - x0) * tpp
+                t1 = t0 + tpp
+                vals = None
+                if d and d[0] <= t0 and t1 <= d[1] + d[3]:
+                    # 拡大時の細かい波形
+                    a, dpk, dspb = d[0], d[2], d[3]
+                    i0 = int((t0 - a) / dspb)
+                    i1 = min(len(dpk), max(i0 + 1, int(math.ceil((t1 - a) / dspb))))
+                    if i0 < len(dpk):
+                        vals = dpk[i0:i1]
+                if vals is None:
+                    i0 = int(t0 / spb)
+                    if i0 >= n:
+                        break
+                    i1 = min(n, max(i0 + 1, int(math.ceil(t1 / spb))))
+                    vals = [p for p in peaks[i0:i1] if p is not None]
                 if not vals:
                     continue  # まだ読み込んでいない部分
-                v = max(vals) / top
+                v = min(1.0, max(vals) / top)
                 y = max(0.5, amp * v)
                 col = c["wave_sel"] if sx <= px + 0.5 <= ex else c["wave"]
                 cv.create_line(px, mid - y, px, mid + y + 1, fill=col)
@@ -1497,29 +1564,225 @@ class App:
                 msg = "波形を読み込み中…"
             else:
                 msg = None
+            if self.view and not msg and self.detail_loading and not self._detail_ok():
+                cv.create_text(x1 - 4, 3, text="細かい波形を読み込み中…", anchor="ne", fill="#8a96a8",
+                               font=("Yu Gothic UI", 8))
         else:
             cv.create_line(x0, mid, x1, mid, fill=c["wave"])
         if msg:
             cv.create_text(w / 2, h / 2, text=msg, fill="#c8d2e0" if self.wave else c["text"],
                            font=("Yu Gothic UI", 11, "bold" if msg == "音声なし" else "normal"))
-        for x, col in ((sx, c["start"]), (ex, c["end"])):
-            cv.create_line(x, 0, x, h, fill=col, width=2)
+        # 開始=上の三角、終了=下の三角。表示の外にあるときは端に外向きの三角だけ出す
+        for x, col, y, tip in ((sx, c["start"], 0, 8), (ex, c["end"], h, h - 8)):
+            if x0 - 0.5 <= x <= x1 + 0.5:
+                cv.create_line(x, 0, x, h, fill=col, width=2)
+                cv.create_polygon(x - 6, y, x + 6, y, x, tip, fill=col, outline="")
+            else:
+                ox, dx = (x0, -1) if x < x0 else (x1, 1)
+                cy = 6 if y == 0 else h - 6
+                cv.create_polygon(ox + dx * 1, cy - 6, ox + dx * 1, cy + 6, ox + dx * 9, cy, fill=col, outline="")
         if self.playhead is not None:
-            px = x0 + (x1 - x0) * self.playhead / dur
+            px = self._t2x(self.playhead, x0, x1, vs, ve)
+            if not x0 - 0.5 <= px <= x1 + 0.5:
+                px = -10
             cv.create_line(px, 0, px, h, fill="#ffffff", width=1, tags="playhead")
-        cv.create_polygon(sx - 6, 0, sx + 6, 0, sx, 8, fill=c["start"], outline="")
-        cv.create_polygon(ex - 6, h, ex + 6, h, ex, h - 8, fill=c["end"], outline="")
+        if (self.view and not self.detail_job and not self.detail_loading and self.view != self.detail_failed
+                and not self._detail_ok()):
+            self._want_detail()
 
     def set_playhead(self, t):
         """再生位置の線を動かす（None で消す）。波形全体は描き直さずに線だけ動かす。"""
         self.playhead = t
         cv = self.wave_cv
+        if t is not None and self.view and self.info and self.player is not None and not self.player.paused:
+            vs, ve = self.view
+            if not vs <= t <= ve:
+                # 再生が表示の外に出たら、表示を送る
+                span = ve - vs
+                self.set_view(t - span * 0.05, t + span * 0.95)
+                return
         if t is None or not self.info or not cv.find_withtag("playhead"):
             self.schedule_wave_redraw()
             return
         x0, x1 = self.wave_span()
-        px = x0 + (x1 - x0) * t / max(self.info.duration, 1e-6)
+        vs, ve = self.wave_view()
+        px = self._t2x(t, x0, x1, vs, ve)
+        if not x0 - 0.5 <= px <= x1 + 0.5:
+            px = -10
         cv.coords("playhead", px, 0, px, cv.winfo_height())
+
+    # ---- 波形の拡大表示
+    def set_view(self, vs, ve):
+        """波形の表示範囲を変える（全体以上なら全体に戻す）。"""
+        if not self.info:
+            return
+        dur = self.info.duration
+        span = min(max(ve - vs, WAVE_ZOOM_MIN_SPAN), dur)
+        if span >= dur * 0.999:
+            self.view = None
+        else:
+            vs = min(max(vs, 0.0), dur - span)
+            self.view = (vs, vs + span)
+        self._update_zoom_ui()
+        self.schedule_wave_redraw()
+        if self.view:
+            self._want_detail()
+
+    def zoom(self, factor, anchor=None):
+        """factor 倍に拡大（1 未満で縮小）。anchor の時刻は画面上の位置を変えない。"""
+        if not self.info:
+            return
+        vs, ve = self.wave_view()
+        if anchor is None:
+            ph = self.play_pos()
+            anchor = ph if vs <= ph <= ve else (vs + ve) / 2
+        frac = (anchor - vs) / (ve - vs)
+        span = (ve - vs) / factor
+        self.set_view(anchor - frac * span, anchor - frac * span + span)
+
+    def zoom_all(self):
+        if self.info:
+            self.set_view(0, self.info.duration)
+
+    def zoom_to_range(self):
+        """開始〜終了が画面いっぱいになるように拡大（両側に少し余白）。"""
+        if not self.info:
+            return
+        s, e = self.vars["start"].get(), self.vars["end"].get()
+        span = max(e - s, WAVE_ZOOM_MIN_SPAN)
+        m = span * 0.05
+        c = (s + e) / 2
+        self.set_view(c - span / 2 - m, c + span / 2 + m)
+
+    def _update_zoom_ui(self):
+        if not self.info or not self.view:
+            self.wave_sb.set(0, 1)
+            self.zoom_var.set("表示: 全体")
+            return
+        vs, ve = self.view
+        dur = max(self.info.duration, 1e-6)
+        self.wave_sb.set(vs / dur, ve / dur)
+        self.zoom_var.set(f"表示: ×{dur / (ve - vs):.1f}（幅 {ve - vs:.2f} 秒）")
+
+    def on_wave_scroll(self, *args):
+        """波形の下のスクロールバー。"""
+        if not self.info or not self.view:
+            return
+        vs, ve = self.view
+        span = ve - vs
+        if args[0] == "moveto":
+            nvs = float(args[1]) * self.info.duration
+        else:
+            step = span * (0.9 if args[2] == "pages" else 0.1)
+            nvs = vs + int(args[1]) * step
+        self.set_view(nvs, nvs + span)
+
+    def on_wave_wheel(self, event):
+        if not self.info:
+            return
+        notches = event.delta / 120
+        if event.state & 0x0001:  # Shift: 左右に移動
+            if self.view:
+                vs, ve = self.view
+                d = -(ve - vs) * 0.1 * notches
+                self.set_view(vs + d, ve + d)
+            return
+        anchor = None
+        if event.widget is self.wave_cv:
+            x0, x1 = self.wave_span()
+            if x0 <= event.x <= x1:
+                anchor = self._wave_x_to_time(event.x)
+        self.zoom(WAVE_ZOOM_STEP ** notches, anchor)
+
+    def on_wave_pan_press(self, event):
+        if self.info and self.view:
+            self.wave_pan = (event.x, self.view[0])
+
+    def on_wave_pan_drag(self, event):
+        if not self.wave_pan or not self.info or not self.view:
+            return
+        x, vs0 = self.wave_pan
+        x0, x1 = self.wave_span()
+        span = self.view[1] - self.view[0]
+        nvs = vs0 - (event.x - x) / max(1, x1 - x0) * span
+        self.set_view(nvs, nvs + span)
+
+    # 拡大したときは、表示範囲（とその前後）だけを細かく読み直す
+    def _detail_need(self):
+        """今の表示で 1 区間に許される秒数（1 ピクセル分）。"""
+        x0, x1 = self.wave_span()
+        vs, ve = self.wave_view()
+        return (ve - vs) / max(1, x1 - x0)
+
+    def _detail_ok(self):
+        """全体の波形か、読み込み済みの細かい波形で、今の表示を十分な細かさで描けるか。"""
+        if not self.view or not self.wave:
+            return True
+        need = self._detail_need()
+        if self.wave[1] <= need:
+            return True
+        d = self.wave_detail
+        vs, ve = self.view
+        return bool(d) and d[0] <= vs + 1e-6 and ve <= d[1] + d[3] and d[3] <= need * 1.01
+
+    def _drop_detail(self):
+        self.detail_seq += 1
+        if self.detail_stop:
+            self.detail_stop["flag"] = True
+        self.detail_stop = None
+        self.detail_loading = False
+        if self.detail_job:
+            self.root.after_cancel(self.detail_job)
+            self.detail_job = None
+        self.wave_detail = None
+
+    def _want_detail(self):
+        if self.detail_job:
+            self.root.after_cancel(self.detail_job)
+        self.detail_job = self.root.after(WAVE_DETAIL_DELAY_MS, self._load_detail)
+
+    def _load_detail(self):
+        self.detail_job = None
+        if (not self.info or not self.view or not self.wave or self.wave_state != "ready"
+                or self._detail_ok()):
+            return
+        x0, x1 = self.wave_span()
+        px = max(1, int(x1 - x0))
+        vs, ve = self.view
+        span = ve - vs
+        a = max(0.0, vs - span / 2)
+        b = min(self.info.duration, ve + span / 2)
+        per = max(1, int(span * WAVE_RATE / (2 * px)))  # 1 ピクセルに 2 区間
+        if self.detail_stop:
+            self.detail_stop["flag"] = True
+        self.detail_seq += 1
+        seq, stop = self.detail_seq, {"flag": False}
+        self.detail_stop = stop
+        self.detail_loading = True
+        ffmpeg, path = self.ffmpeg, self.path
+
+        def work():
+            out = []
+            try:
+                ok = _wave_segment(ffmpeg, path, a, b - a, per, out, stop)
+            except Exception:
+                ok = False
+            try:
+                self.root.after(0, lambda: self._set_detail(seq, a, b, out if ok else None, per / WAVE_RATE))
+            except (tk.TclError, RuntimeError):
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def _set_detail(self, seq, a, b, peaks, spb):
+        if seq != self.detail_seq:
+            return
+        self.detail_loading = False
+        self.detail_stop = None
+        if peaks:
+            self.wave_detail = (a, min(b, a + len(peaks) * spb), peaks, spb)
+        else:
+            self.detail_failed = self.view  # 同じ表示で読み直し続けないように
+        self.schedule_wave_redraw()
 
     # ---- 再生（「再生」の欄で。再生位置は開始・終了とは別に持ち、開始〜終了の間だけ動く）
     def _key(self, fn):
@@ -1736,7 +1999,13 @@ class App:
 
     def _wave_x_to_time(self, x):
         x0, x1 = self.wave_span()
-        return min(max(0.0, (x - x0) / max(1, x1 - x0) * self.info.duration), self.info.duration)
+        vs, ve = self.wave_view()
+        x = min(max(x, x0), x1)
+        return min(max(0.0, vs + (x - x0) / max(1, x1 - x0) * (ve - vs)), self.info.duration)
+
+    def _wave_round(self, t):
+        """波形で指した時刻の丸め。拡大しているときは細かく。"""
+        return round(t, 3 if self.view and self.view[1] - self.view[0] < 60 else 2)
 
     def on_wave_press(self, event):
         if not self.info or self.busy:
@@ -1747,11 +2016,11 @@ class App:
             self.wave_drag = "start"
         else:
             self.wave_drag = "end"
-        self.set_time(self.wave_drag, round(t, 2))
+        self.set_time(self.wave_drag, self._wave_round(t))
 
     def on_wave_drag(self, event):
         if self.wave_drag and self.info and not self.busy:
-            self.set_time(self.wave_drag, round(self._wave_x_to_time(event.x), 2))
+            self.set_time(self.wave_drag, self._wave_round(self._wave_x_to_time(event.x)))
 
     # ---- 変換
     def choose_outdir(self):
