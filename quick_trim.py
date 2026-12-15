@@ -26,7 +26,7 @@ try:
 except ImportError:
     HAS_DND = False
 
-APP_VERSION = "1.4.1"
+APP_VERSION = "1.5"
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 SETTINGS_PATH = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "QuickTrim", "settings.json")
 
@@ -891,8 +891,8 @@ class App:
     def __init__(self, root):
         self.root = root
         root.title(f"QuickTrim {APP_VERSION} - 切り出し＆軽量変換")
-        root.geometry("840x780")
-        root.minsize(760, 765)
+        root.geometry("1060x815")
+        root.minsize(1000, 800)
         icon = resource_path("icon.ico")
         if icon:
             try:
@@ -910,12 +910,13 @@ class App:
         self.cancelled = False
         self.current_out = None
         self.thumb_imgs = {}
-        self.thumb_seq = {"start": 0, "end": 0}
-        self.thumb_busy = {"start": False, "end": False}   # 正確なフレームを作成中か
-        self.thumb_proc = {"start": None, "end": None}     # 作成中の ffmpeg（打ち切り用）
-        self.thumb_jobs = {"start": None, "end": None}     # 動きが止まるのを待つタイマー
-        self.thumb_want = {"start": None, "end": None}     # 次に作る (seq, 秒)
-        self.thumb_shown = {"start": ("none", 0), "end": ("none", 0)}
+        keys = ("start", "play", "end")   # 開始位置・再生位置・終了位置の欄
+        self.thumb_seq = {k: 0 for k in keys}
+        self.thumb_busy = {k: False for k in keys}   # 正確なフレームを作成中か
+        self.thumb_proc = {k: None for k in keys}    # 作成中の ffmpeg（打ち切り用）
+        self.thumb_jobs = {k: None for k in keys}    # 動きが止まるのを待つタイマー
+        self.thumb_want = {k: None for k in keys}    # 次に作る (seq, 秒)
+        self.thumb_shown = {k: ("none", 0) for k in keys}
         self.thumb_cache = None
         self.thumb_cache_seq = 0
         self.wave = None          # (peaks, 1区間の秒数)
@@ -923,8 +924,7 @@ class App:
         self.wave_seq = 0
         self.wave_redraw_job = None
         self.wave_drag = None
-        self.player = None        # 再生中（一時停止中も含む）の Player
-        self.play_mode = None     # "range"（開始→終了を開始位置の欄で）/ "tail"（終了の手前を終了位置の欄で）
+        self.player = None        # 再生中（一時停止中も含む）の Player。再生は「再生」の欄に出し、開始〜終了の間だけ
         self.play_img = None
         self.play_job = None
         self.replay_job = None    # 位置を動かした後、少し待ってから再生し直すタイマー
@@ -964,24 +964,24 @@ class App:
         thumbs = ttk.Frame(self.root)
         thumbs.pack(fill="x", **pad)
         self.thumb_lbl = {}
-        for i, key in enumerate(("start", "end")):
-            f = ttk.LabelFrame(thumbs, text="開始位置" if key == "start" else "終了位置")
+        panels = (("start", "開始位置", self.play_range), ("play", "再生（クリックで再生／一時停止）", self.toggle_play),
+                  ("end", "終了位置", self.play_tail))
+        for i, (key, title, fn) in enumerate(panels):
+            f = ttk.LabelFrame(thumbs, text=title)
             f.grid(row=0, column=i, sticky="nsew", padx=5)
             thumbs.columnconfigure(i, weight=1)
             lbl = tk.Label(f, bg="#222", fg="#aaa", width=40, height=10, text="—", cursor="hand2")
             lbl.pack(padx=4, pady=4)
-            lbl.bind("<Button-1>", lambda e, m=("range" if key == "start" else "tail"): self.toggle_play(m))
+            lbl.bind("<Button-1>", lambda e, fn=fn: fn())
             self.thumb_lbl[key] = lbl
 
         pf = ttk.Frame(self.root)
         pf.pack(fill="x", padx=15, pady=(0, 2))
-        self.play_btns = {
-            "range": ttk.Button(pf, text="▶ 範囲を再生", command=lambda: self.toggle_play("range")),
-            "tail": ttk.Button(pf, text=f"▶ 終了の手前 {TAIL_SECONDS:g} 秒を再生",
-                               command=lambda: self.toggle_play("tail")),
-        }
-        self.play_btns["range"].pack(side="left")
-        self.play_btns["tail"].pack(side="left", padx=(6, 0))
+        self.play_btn = ttk.Button(pf, text="▶ 再生 (Space)", width=20, command=self.toggle_play)
+        self.play_btn.pack(side="left")
+        ttk.Button(pf, text="▶ 開始から再生", command=self.play_range).pack(side="left", padx=(6, 0))
+        ttk.Button(pf, text=f"▶ 終了の手前 {TAIL_SECONDS:g} 秒を再生", command=self.play_tail
+                   ).pack(side="left", padx=(6, 0))
         self.stop_btn = ttk.Button(pf, text="■ 停止", width=7, command=self.stop_play, state="disabled")
         self.stop_btn.pack(side="left", padx=(6, 0))
         self.play_time = tk.StringVar(value="")
@@ -1000,8 +1000,8 @@ class App:
         tf = ttk.Frame(self.root)
         tf.pack(fill="x", **pad)
         tf.columnconfigure(1, weight=1)
-        self.vars = {"start": tk.DoubleVar(value=0), "end": tk.DoubleVar(value=0)}
-        self.txts = {"start": tk.StringVar(value=fmt_time(0)), "end": tk.StringVar(value=fmt_time(0))}
+        self.vars = {k: tk.DoubleVar(value=0) for k in ("start", "end", "play")}
+        self.txts = {k: tk.StringVar(value=fmt_time(0)) for k in ("start", "end", "play")}
         self.scales = {}
         ttk.Label(tf, text="波形", width=4).grid(row=0, column=0, sticky="w")
         self.wave_cv = tk.Canvas(tf, height="66p", bg=WAVE_COLORS["bg"], highlightthickness=0,
@@ -1011,7 +1011,7 @@ class App:
         self.wave_cv.bind("<Button-1>", self.on_wave_press)
         self.wave_cv.bind("<B1-Motion>", self.on_wave_drag)
         self.wave_cv.bind("<ButtonRelease-1>", lambda e: setattr(self, "wave_drag", None))
-        for row, (key, label) in enumerate((("start", "開始"), ("end", "終了")), start=1):
+        for row, (key, label) in enumerate((("start", "開始"), ("end", "終了"), ("play", "再生")), start=1):
             ttk.Label(tf, text=label, width=4).grid(row=row, column=0, sticky="w")
             sc = ttk.Scale(tf, from_=0, to=1, variable=self.vars[key], orient="horizontal",
                            command=lambda v, k=key: self.on_scale(k))
@@ -1027,7 +1027,7 @@ class App:
             self.scales[key] = sc
         self.len_var = tk.StringVar(value="切り出し長さ: —")
         lf = ttk.Frame(tf)
-        lf.grid(row=3, column=1, columnspan=3, sticky="ew", padx=6)
+        lf.grid(row=4, column=1, columnspan=3, sticky="ew", padx=6)
         ttk.Label(lf, textvariable=self.len_var).pack(side="left")
         self.fit_btn = ttk.Button(lf, text="音声の前後に合わせる", command=self.fit_to_audio, takefocus=False)
         self.fit_btn.pack(side="left", padx=12)
@@ -1082,7 +1082,7 @@ class App:
         self.last_output = None
 
         self.root.bind("<Control-o>", lambda e: self.browse())
-        self.root.bind("<space>", lambda e: self._key(lambda: self.toggle_play(self.play_mode or "range")))
+        self.root.bind("<space>", lambda e: self._key(self.toggle_play))
         for k, key in (("s", "start"), ("e", "end")):
             self.root.bind(f"<KeyPress-{k}>", lambda e, key=key: self._key(lambda: self.mark(key)))
             self.root.bind(f"<KeyPress-{k.upper()}>", lambda e, key=key: self._key(lambda: self.mark(key)))
@@ -1178,7 +1178,7 @@ class App:
             kind = "音声のみ"
         self.info_var.set(f"{os.path.basename(path)}   [{kind} / {fmt_time(info.duration)}]")
         self.drop.config(text=os.path.basename(path) + "\n（別のファイルをドロップで差し替え）")
-        for key in ("start", "end"):
+        for key in ("start", "end", "play"):
             self.scales[key].config(to=info.duration)
             self.thumb_shown[key] = ("none", 0)
             self.thumb_want[key] = None
@@ -1186,18 +1186,23 @@ class App:
         self.thumb_cache = None
         self.set_time("start", 0)
         self.set_time("end", info.duration)
+        self.seek(0)
         self.progress["value"] = 0
         self.open_btn.config(state="disabled")
         self.status.set("開始・終了を指定して「変換開始」を押してください")
         self.update_format_hint()
         if not info.has_video:
-            for lbl in self.thumb_lbl.values():
-                lbl.config(image="", text="（音声ファイル）", width=40, height=10)
+            for key in ("start", "end"):
+                self.thumb_lbl[key].config(image="", text="（音声ファイル）", width=40, height=10)
+            self._refresh_thumb("play")
         self.start_wave()
 
     # ---- 時間操作
     def set_time(self, key, sec):
         if not self.info:
+            return
+        if key == "play":
+            self.seek(sec)
             return
         sec = min(max(0.0, sec), self.info.duration)
         self.vars[key].set(sec)
@@ -1236,7 +1241,9 @@ class App:
     # 一覧がその付近にまだ無いときは、ffmpeg を 1 本ずつ、終わりしだい最新の位置で作り直して出し続ける。
     def thumb_time(self, key):
         t = self.vars[key].get()
-        return max(0.0, t - 0.1) if key == "end" else t
+        if key == "end" or (key == "play" and t > self.info.duration - 0.1):
+            return max(0.0, t - 0.1)  # 最後ちょうどのフレームは無いことがある
+        return t
 
     def schedule_thumb(self, key):
         if not (self.info and self.info.has_video):
@@ -1303,8 +1310,8 @@ class App:
         self._kick_thumb(key)
 
     def _show_thumb(self, key, data, shown):
-        if self.player and self.play_panel() == key:
-            return  # この欄は再生中。止めたときに出し直す
+        if self.player and key == "play":
+            return  # 再生中。止めたときに出し直す
         try:
             img = tk.PhotoImage(data=data)
         except tk.TclError:
@@ -1514,10 +1521,7 @@ class App:
         px = x0 + (x1 - x0) * t / max(self.info.duration, 1e-6)
         cv.coords("playhead", px, 0, px, cv.winfo_height())
 
-    # ---- 再生（サムネイルの欄で）
-    def play_panel(self, mode=None):
-        return "start" if (mode or self.play_mode) == "range" else "end"
-
+    # ---- 再生（「再生」の欄で。再生位置は開始・終了とは別に持ち、開始〜終了の間だけ動く）
     def _key(self, fn):
         """キー操作。時刻の入力欄などで文字を打っているときは何もしない。"""
         w = self.root.focus_get()
@@ -1525,48 +1529,37 @@ class App:
             return
         fn()
 
-    def toggle_play(self, mode):
+    def play_pos(self):
+        return self.vars["play"].get()
+
+    def _set_pos(self, sec):
+        """再生位置を開始〜終了の間に収めて記録し、波形の線を動かす。"""
+        s, e = self.vars["start"].get(), self.vars["end"].get()
+        sec = min(max(sec, s), max(s, e))
+        self.vars["play"].set(sec)
+        self.txts["play"].set(fmt_time(sec))
+        self.set_playhead(sec)
+        return sec
+
+    def seek(self, sec):
+        """再生位置を移す。再生中なら止めてその位置の画面を見せ、動きが止まったらそこから再生し直す。"""
         if not self.info:
             return
-        p = self.player
-        if p and self.play_mode == mode:
-            if p.paused:
-                p.resume()
-            else:
-                p.pause()
-            self._update_play_ui()
-        else:
-            self.start_play(mode)
-
-    def play_bounds(self, mode):
-        s, e = self.vars["start"].get(), self.vars["end"].get()
-        if mode == "range":
-            return s, e
-        return max(s, e - TAIL_SECONDS), e
-
-    def start_play(self, mode, start=None):
-        self.stop_play(refresh=False)
-        a, b = self.play_bounds(mode)
-        if start is not None:
-            a = start
-        if b - a <= 0.05:
-            self.status.set("範囲が短すぎて再生できません")
-            return
-        old_panel = self.play_panel() if self.play_mode else None
-        self.play_mode = mode
-        if old_panel and old_panel != self.play_panel(mode):
-            self._refresh_thumb(old_panel)
-        self.player = Player(self.ffmpeg, self.path, self.info, a, b, (320, 180))
-        lbl = self.thumb_lbl[self.play_panel()]
-        if self.player.w:
-            self.play_img = tk.PhotoImage(width=self.player.w, height=self.player.h)
-            lbl.config(image=self.play_img, text="", width=320, height=180)
-        else:
-            self.play_img = None
+        playing = (self.player is not None and not self.player.paused) or self.replay_job is not None
+        self._halt_player()
+        self._set_pos(sec)
+        self._refresh_thumb("play")
+        if playing:
+            self.replay_job = self.root.after(REPLAY_DELAY_MS, self._replay)
         self._update_play_ui()
-        self._play_tick()
 
-    def stop_play(self, refresh=True):
+    def _replay(self):
+        self.replay_job = None
+        if self.info and self.player is None:
+            self.start_play()
+
+    def _halt_player(self):
+        """再生を止める（位置はそのまま。欄の出し直しは呼んだ側で）。"""
         for job in ("play_job", "replay_job"):
             if getattr(self, job):
                 self.root.after_cancel(getattr(self, job))
@@ -1574,36 +1567,80 @@ class App:
         if self.player:
             self.player.stop()
             self.player = None
-            if refresh:
-                self._refresh_thumb(self.play_panel())
         self.play_img = None
-        if refresh:
-            self.play_mode = None
-        self.set_playhead(None)
+
+    def toggle_play(self):
+        if not self.info:
+            return
+        p = self.player
+        if p:
+            if p.paused:
+                p.resume()
+            else:
+                p.pause()
+            self._update_play_ui()
+        elif self.replay_job:
+            self.stop_play()  # 位置を動かした直後の「再生し直し待ち」を取り消す
+        else:
+            self.start_play()
+
+    def play_range(self):
+        """開始から再生。"""
+        if self.info:
+            self.start_play(self.vars["start"].get())
+
+    def play_tail(self):
+        """終了の手前 TAIL_SECONDS 秒から再生。"""
+        if self.info:
+            s, e = self.vars["start"].get(), self.vars["end"].get()
+            self.start_play(max(s, e - TAIL_SECONDS))
+
+    def start_play(self, start=None):
+        self._halt_player()
+        s, e = self.vars["start"].get(), self.vars["end"].get()
+        a = self.play_pos() if start is None else start
+        if a >= e - 0.05:
+            a = s  # 終わりまで来ていたら開始から
+        a = self._set_pos(a)
+        if e - a <= 0.05:
+            self.status.set("範囲が短すぎて再生できません")
+            self._refresh_thumb("play")
+            self._update_play_ui()
+            return
+        self.player = Player(self.ffmpeg, self.path, self.info, a, e, (320, 180))
+        if self.player.w:
+            self.play_img = tk.PhotoImage(width=self.player.w, height=self.player.h)
+            self.thumb_lbl["play"].config(image=self.play_img, text="", width=320, height=180)
+        self._update_play_ui()
+        self._play_tick()
+
+    def stop_play(self):
+        self._halt_player()
+        self._refresh_thumb("play")
         self._update_play_ui()
 
     def _refresh_thumb(self, key):
-        """再生で上書きしていた欄に、その位置のサムネイルを出し直す。"""
+        """欄にその位置のサムネイルを出し直す。"""
         if not self.info:
             return
         if self.info.has_video:
             self.thumb_shown[key] = ("none", 0)
             self.schedule_thumb(key)
+        elif key == "play":
+            self.thumb_lbl[key].config(image="", text=f"（音声ファイル）\n{fmt_time(self.play_pos())}",
+                                       width=40, height=10)
         else:
             self.thumb_lbl[key].config(image="", text="（音声ファイル）", width=40, height=10)
 
     def _update_play_ui(self):
         p = self.player
-        for mode, btn in self.play_btns.items():
-            base = "▶ 範囲を再生" if mode == "range" else f"▶ 終了の手前 {TAIL_SECONDS:g} 秒を再生"
-            if p and self.play_mode == mode:
-                btn.config(text="▶ 再開" if p.paused else "❚❚ 一時停止")
-            else:
-                btn.config(text=base)
-        state = "normal" if p else "disabled"
-        self.stop_btn.config(state=state)
+        if p:
+            self.play_btn.config(text="▶ 再開 (Space)" if p.paused else "❚❚ 一時停止 (Space)")
+        else:
+            self.play_btn.config(text="▶ 再生 (Space)")
+        self.stop_btn.config(state="normal" if (p or self.replay_job) else "disabled")
         for b in self.mark_btns.values():
-            b.config(state=state)
+            b.config(state="normal" if self.info else "disabled")
         if not p:
             self.play_time.set("")
 
@@ -1615,22 +1652,21 @@ class App:
         f = p.next_frame()
         if f is not None and self.play_img is not None:
             self.play_img.configure(data=b"P6 %d %d 255 " % (p.w, p.h) + f)
-        pos = p.position()
+        pos = self._set_pos(p.position())
         self.play_time.set(("❚❚ " if p.paused else "▶ ") + fmt_time(pos))
         if not p.w:  # 音声だけのファイルは欄に再生位置を出す
-            self.thumb_lbl[self.play_panel()].config(text=f"再生中\n{fmt_time(pos)}")
-        self.set_playhead(pos)
+            self.thumb_lbl["play"].config(text=f"再生中\n{fmt_time(pos)}")
         if p.finished():
+            self._set_pos(min(p.until, self.vars["end"].get()))
             self.stop_play()
             return
         self.play_job = self.root.after(8, self._play_tick)
 
     def mark(self, key):
-        """再生中の位置を開始／終了にする。"""
-        p = self.player
-        if not p:
+        """再生位置を開始／終了にする（再生中でも止まっていても）。"""
+        if not self.info:
             return
-        pos = round(p.position(), 3)
+        pos = round(self.player.position() if self.player else self.play_pos(), 3)
         self.marking = True
         try:
             self.set_time(key, pos)
@@ -1638,40 +1674,29 @@ class App:
             self.marking = False
 
     def on_time_changed(self, key):
-        """再生中に開始・終了が変わったときの扱い。"""
-        p, mode = self.player, self.play_mode
-        if not p or not mode:
-            return
-        e = self.vars["end"].get()
-        if mode == "range" and key == "end":
-            # 範囲の再生中に終了を変えた: 止めずに終わりだけ変える（延ばしたときは今の位置から作り直す）
-            if e > p.until + 0.01 and not p.paused:
-                self.start_play("range", start=p.position())
-            else:
-                p.until = e
-            return
-        if self.marking:
+        """開始・終了が変わったとき。再生位置は動かさず、範囲の外に出たときだけ範囲の端へ寄せる。"""
+        s, e = self.vars["start"].get(), self.vars["end"].get()
+        p = self.player
+        if p:
+            pos = p.position()
             if key == "end":
-                p.until = min(p.until, e)  # 「ここを終了に」: そこで止まる
+                if self.marking:
+                    p.until = min(p.until, e)  # 「ここを終了に」: そこで止まる
+                elif e > p.until + 0.01 and not p.paused:
+                    self.start_play(pos)  # 延ばした: 今の位置から作り直す
+                else:
+                    p.until = e
+                return
+            if s > pos + 0.01:
+                self.seek(s)  # 開始が再生位置を追い越した: 開始から再生し直す
             return
-        if (mode == "range" and key == "start") or (mode == "tail" and key == "end"):
-            # 再生中の欄の位置を動かした: いったん止めてその位置の画面を見せ、動きが止まったら再生し直す
-            self.player.stop()
-            self.player = None
-            self._refresh_thumb(self.play_panel())
-            self.set_playhead(None)
-            self._update_play_ui()
-            if self.play_job:
-                self.root.after_cancel(self.play_job)
-                self.play_job = None
+        pos = self.play_pos()
+        if not (s <= pos <= max(s, e)):
             if self.replay_job:
-                self.root.after_cancel(self.replay_job)
-            self.replay_job = self.root.after(REPLAY_DELAY_MS, lambda m=mode: self._replay(m))
-
-    def _replay(self, mode):
-        self.replay_job = None
-        if self.info and self.play_mode == mode and self.player is None:
-            self.start_play(mode)
+                self.seek(pos)
+            else:
+                self._set_pos(pos)
+                self._refresh_thumb("play")
 
     # ---- 音声の前後に合わせる
     def fit_to_audio(self):
